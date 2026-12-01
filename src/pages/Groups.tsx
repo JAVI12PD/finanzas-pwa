@@ -7,6 +7,7 @@ import {
   Link2,
   ArrowRight,
   Upload,
+  Download,
   Pencil,
   Trash2,
   CheckCircle2,
@@ -54,6 +55,7 @@ import {
 import { formatEUR, formatMonthLabel, getMonthKey } from '../lib/format';
 import { SplitExpenseModal } from '../components/SplitExpenseModal';
 import { SettleUpImportModal } from '../components/SettleUpImportModal';
+import { SettleUpExportModal } from '../components/SettleUpExportModal';
 import { MonthStrip } from '../components/MonthStrip';
 
 interface GroupsProps {
@@ -152,6 +154,7 @@ export function Groups({
     amount: number;
   } | null>(null);
   const [importOpen, setImportOpen] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
 
   const lastHandledTriggerRef = useRef(openNewTrigger);
 
@@ -1273,14 +1276,25 @@ export function Groups({
 
               {/* 4. Acciones generales */}
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <button
-                  type="button"
-                  onClick={() => setImportOpen(true)}
-                  className="flex items-center gap-1.5 px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-white rounded-xl cursor-pointer"
-                >
-                  <Upload className="w-4 h-4 text-sky-400" />
-                  Importar CSV de Settle Up
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setImportOpen(true)}
+                    className="flex items-center gap-1.5 px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-white rounded-xl cursor-pointer"
+                  >
+                    <Upload className="w-4 h-4 text-sky-400" />
+                    Importar CSV de Settle Up
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setExportOpen(true)}
+                    className="flex items-center gap-1.5 px-3.5 py-2 bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-xs font-semibold text-emerald-300 rounded-xl cursor-pointer"
+                  >
+                    <Download className="w-4 h-4" />
+                    Exportar CSV (Settle Up)
+                  </button>
+                </div>
 
                 {isOwner && (
                   <button
@@ -1394,18 +1408,32 @@ export function Groups({
                     </span>
                   </h3>
 
-                  {(showAllTx || periodScope === 'month' || filteredExpenses.length > 0) && (
-                    <div className="relative">
-                      <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
-                      <input
-                        type="text"
-                        value={search}
-                        onChange={(e) => setSearch(e.target.value)}
-                        placeholder="Buscar..."
-                        className="bg-slate-950 border border-slate-800 rounded-lg pl-8 pr-2.5 py-1 text-xs text-white focus:outline-none focus:border-emerald-500 w-36 sm:w-52"
-                      />
-                    </div>
-                  )}
+                  <div className="flex items-center gap-2">
+                    {expenses.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setExportOpen(true)}
+                        title="Exportar CSV compatible con Settle Up"
+                        className="flex items-center gap-1.5 px-2.5 py-1 bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-300 text-xs font-semibold rounded-lg transition cursor-pointer"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span className="hidden sm:inline">Exportar CSV</span>
+                      </button>
+                    )}
+
+                    {(showAllTx || periodScope === 'month' || filteredExpenses.length > 0) && (
+                      <div className="relative">
+                        <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="text"
+                          value={search}
+                          onChange={(e) => setSearch(e.target.value)}
+                          placeholder="Buscar..."
+                          className="bg-slate-950 border border-slate-800 rounded-lg pl-8 pr-2.5 py-1 text-xs text-white focus:outline-none focus:border-emerald-500 w-36 sm:w-52"
+                        />
+                      </div>
+                    )}
+                  </div>
                 </div>
 
                 {displayedExpenses.length === 0 ? (
@@ -1895,6 +1923,16 @@ export function Groups({
               await loadGroupDetails(activeGroup.id);
               onFinancesChanged();
             }}
+          />
+
+          <SettleUpExportModal
+            open={exportOpen}
+            onClose={() => setExportOpen(false)}
+            groupId={activeGroup.id}
+            groupName={activeGroup.name}
+            members={members}
+            expenses={expenses}
+            defaultMonthKey={periodScope === 'month' ? selectedMonthKey : undefined}
           />
         </>
       )}
