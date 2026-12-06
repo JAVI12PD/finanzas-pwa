@@ -835,7 +835,7 @@ export function Dashboard({
               </span>
               <span className="text-[10px] text-slate-500 block mt-0.5">
                 {accumulatedStats.syncedGroupNames.length > 0
-                  ? 'imaginBank + efectivo Trade Rep.'
+                  ? 'Suma en cuentas bancarias'
                   : 'Saldo líquido total'}
               </span>
             </div>

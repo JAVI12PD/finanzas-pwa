@@ -133,7 +133,7 @@ export interface SplitMatchContext {
   expenses: SplitExpense[];
 }
 
-export type ImportRuleSourceFilter = 'imaginbank' | 'trade_republic';
+export type ImportRuleSourceFilter = 'imaginbank' | 'trade_republic' | 'sabadell';
 
 export interface ImportRule {
   id: string;

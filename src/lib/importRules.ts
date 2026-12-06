@@ -35,11 +35,20 @@ export function isGenericBankConcept(rawConcept: string): boolean {
   return (
     norm.startsWith('BIZUM ENVIADO') ||
     norm.startsWith('BIZUM RECIBIDO') ||
+    norm.startsWith('PAGO BIZUM') ||
+    norm.startsWith('ABONO BIZUM') ||
     norm.startsWith('PAGO TRANSFERENCIAS') ||
     norm.startsWith('TRANSFER INMEDIATA') ||
     norm.startsWith('TRANSF. A SU FAVOR') ||
+    norm.startsWith('TRANSFERENCIA A') ||
+    norm.startsWith('ABONO TRANSFERENCIA') ||
+    norm.startsWith('TRASPASO') ||
+    norm.startsWith('PARA AHORRO SABADELL') ||
     norm.startsWith('COMPRA CON TARJETA') ||
     norm.startsWith('REINTEGRO') ||
+    norm.startsWith('ENVIO DE INSTANT MONEY') ||
+    norm.startsWith('PRESTAMOS') ||
+    norm.startsWith('ADEUDO RECIBO') ||
     norm.startsWith('TRANSFER_')
   );
 }
@@ -76,7 +85,7 @@ function isPolarityCompatible(
 }
 
 export interface RuleMatchCandidate {
-  source?: 'imaginbank' | 'trade_republic';
+  source?: 'imaginbank' | 'trade_republic' | 'sabadell';
   rawConcept: string;
   description: string;
   amount: number;

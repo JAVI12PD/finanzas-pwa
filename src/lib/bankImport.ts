@@ -13,7 +13,7 @@ import { classifyMerchantCategory } from './categoryClassifier';
 
 export type { SplitMatchContext };
 
-export type BankSource = 'trade_republic' | 'imaginbank';
+export type BankSource = 'trade_republic' | 'imaginbank' | 'sabadell';
 
 export type SkipReason =
   | 'already_imported'
@@ -47,6 +47,7 @@ export interface ParsedBankRow {
   selected: boolean;
   meta: {
     accountIban?: string;
+    accountHolderName?: string;
     counterpartyIban?: string;
     counterpartyName?: string;
     mcc?: string;
@@ -57,6 +58,7 @@ export interface ParsedBankRow {
     isPending?: boolean;
     isInternalDirection?: 'inbound' | 'outbound';
     isOwnCounterparty?: boolean;
+    pairedInCurrentBatch?: boolean;
     appliedRuleId?: string;
   };
 }
@@ -65,6 +67,12 @@ function ownIbansStorageKey(userId?: string): string {
   return userId
     ? `finanzas_bank_own_ibans_v2_${userId}`
     : 'finanzas_bank_own_ibans_v1';
+}
+
+function ownNamesStorageKey(userId?: string): string {
+  return userId
+    ? `finanzas_bank_own_names_v1_${userId}`
+    : 'finanzas_bank_own_names_v1';
 }
 
 export function getSavedOwnIbans(userId?: string): string[] {
@@ -86,6 +94,36 @@ export function saveOwnIbans(ibans: string[], userId?: string): void {
       new Set(ibans.map(normalizeIban).filter((v) => v.length >= 10))
     );
     localStorage.setItem(ownIbansStorageKey(userId), JSON.stringify(unique));
+  } catch {
+    // Ignore storage errors in private mode
+  }
+}
+
+export function getSavedOwnNames(userId?: string): string[] {
+  try {
+    const raw = localStorage.getItem(ownNamesStorageKey(userId));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((v): v is string => typeof v === 'string' && v.trim().length >= 3)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveOwnNames(names: string[], userId?: string): void {
+  try {
+    const seenNorm = new Set<string>();
+    const unique: string[] = [];
+    for (const rawName of names) {
+      const cleaned = cleanSpaces(rawName);
+      const norm = normalizeText(cleaned);
+      if (cleaned.length < 3 || seenNorm.has(norm)) continue;
+      seenNorm.add(norm);
+      unique.push(cleaned);
+    }
+    localStorage.setItem(ownNamesStorageKey(userId), JSON.stringify(unique));
   } catch {
     // Ignore storage errors in private mode
   }
@@ -165,18 +203,54 @@ function parseDelimitedCSV(text: string, delimiter: ',' | ';'): string[][] {
 
 function parseSpanishAmount(raw: string): number {
   const cleaned = raw
-    .replace(/EUR/gi, '')
+    .replace(/EUR|€/gi, '')
     .replace(/\s+/g, '')
-    .replace(/\./g, '')
-    .replace(',', '.');
-  const num = parseFloat(cleaned);
+    .trim();
+  if (!cleaned) return NaN;
+
+  const hasComma = cleaned.includes(',');
+  const hasDot = cleaned.includes('.');
+  let normalized = cleaned;
+  if (hasComma && hasDot) {
+    normalized =
+      cleaned.lastIndexOf(',') > cleaned.lastIndexOf('.')
+        ? cleaned.replace(/\./g, '').replace(',', '.')
+        : cleaned.replace(/,/g, '');
+  } else if (hasComma) {
+    normalized = cleaned.replace(',', '.');
+  } else if (/^-?\d{1,3}(\.\d{3})+$/.test(cleaned)) {
+    normalized = cleaned.replace(/\./g, '');
+  }
+
+  const num = parseFloat(normalized);
   return isNaN(num) ? NaN : Number(num.toFixed(2));
 }
 
+function parseFlexibleAmount(raw: unknown): number {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) ? Number(raw.toFixed(2)) : NaN;
+  }
+  return parseSpanishAmount(String(raw ?? ''));
+}
+
 function parseSpanishDateToISO(raw: string): string | null {
-  const match = raw.trim().match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
-  if (!match) return null;
-  return `${match[3]}-${match[2]}-${match[1]}`;
+  const s = raw.trim();
+  const dmy = s.match(/^(\d{2})[/-](\d{2})[/-](\d{4})$/);
+  if (dmy) return `${dmy[3]}-${dmy[2]}-${dmy[1]}`;
+  const iso = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (iso) return `${iso[1]}-${iso[2]}-${iso[3]}`;
+  return null;
+}
+
+function parseFlexibleDateToISO(raw: unknown): string | null {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 20000 && raw < 100000) {
+    const utcMs = Date.UTC(1899, 11, 30) + Math.floor(raw) * 86400000;
+    return new Date(utcMs).toISOString().slice(0, 10);
+  }
+  if (raw instanceof Date && !isNaN(raw.getTime())) {
+    return raw.toISOString().slice(0, 10);
+  }
+  return parseSpanishDateToISO(String(raw ?? ''));
 }
 
 export function resolveCategoryId(
@@ -207,24 +281,42 @@ export function resolveCategoryId(
   return searchPool[0]?.id ?? '';
 }
 
+function tokenMatchesCorruptedAccent(
+  haystackNorm: string,
+  token: string
+): boolean {
+  if (haystackNorm.includes(token)) return true;
+  if (token.length < 5) return false;
+  for (let i = 1; i < token.length - 1; i++) {
+    if ('AEIOU'.includes(token[i])) {
+      const gapped = `${token.slice(0, i)} ${token.slice(i + 1)}`;
+      if (haystackNorm.includes(gapped)) return true;
+    }
+  }
+  return false;
+}
+
 function isOwnCounterparty(
   counterpartyIban: string,
   counterpartyName: string,
   ownIbans: Set<string>,
-  profileFullName: string
+  ownNames: string | string[]
 ): boolean {
   const normIban = normalizeIban(counterpartyIban);
   if (normIban && ownIbans.has(normIban)) return true;
 
   const normCounter = normalizeText(counterpartyName);
-  const normProfile = normalizeText(profileFullName);
-  if (normCounter && normProfile) {
+  if (!normCounter) return false;
+
+  const candidateNames = Array.isArray(ownNames) ? ownNames : [ownNames];
+  for (const rawOwnName of candidateNames) {
+    const normProfile = normalizeText(rawOwnName);
+    if (!normProfile) continue;
     if (normCounter === normProfile) return true;
     const profileTokens = normProfile.split(' ').filter((t) => t.length >= 2);
-    const counterTokens = normCounter.split(' ').filter((t) => t.length >= 2);
     if (
       profileTokens.length >= 2 &&
-      profileTokens.every((t) => counterTokens.includes(t))
+      profileTokens.every((t) => tokenMatchesCorruptedAccent(normCounter, t))
     ) {
       return true;
     }
@@ -236,44 +328,88 @@ function cleanSpaces(s: string): string {
   return s.replace(/\s+/g, ' ').trim();
 }
 
+function isSabadellHeaderRow(cells: string[]): boolean {
+  const norm = cells.map((c) => normalizeText(c));
+  return (
+    norm.includes('CONCEPTO') &&
+    norm.includes('IMPORTE') &&
+    (norm.includes('SALDO') || norm.includes('SALDO DISPONIBLE')) &&
+    (norm.includes('F. OPERATIVA') || norm.includes('FECHA OPERATIVA') || norm.includes('F. VALOR'))
+  );
+}
+
+function isImaginHeaderRow(cells: string[]): boolean {
+  const norm = cells.map((c) => normalizeText(c));
+  return (
+    norm.includes('CONCEPTO') &&
+    norm.includes('FECHA') &&
+    norm.includes('IMPORTE') &&
+    norm.includes('SALDO DISPONIBLE') &&
+    !norm.includes('F. OPERATIVA')
+  );
+}
+
+function isTradeRepublicHeaderRow(cells: string[]): boolean {
+  const lower = cells.map((c) => c.trim().toLowerCase());
+  return (
+    lower.includes('date') &&
+    lower.includes('type') &&
+    lower.includes('amount') &&
+    lower.includes('transaction_id')
+  );
+}
+
+function isBinarySpreadsheetBuffer(buffer: ArrayBuffer, filename: string): boolean {
+  const bytes = new Uint8Array(buffer);
+  const isOle2Xls =
+    bytes.length >= 4 &&
+    bytes[0] === 0xd0 &&
+    bytes[1] === 0xcf &&
+    bytes[2] === 0x11 &&
+    bytes[3] === 0xe0;
+  const isZipXlsx =
+    bytes.length >= 4 &&
+    bytes[0] === 0x50 &&
+    bytes[1] === 0x4b &&
+    bytes[2] === 0x03 &&
+    bytes[3] === 0x04;
+  if (isOle2Xls || isZipXlsx) return true;
+  const lower = filename.toLowerCase();
+  return lower.endsWith('.xls') || lower.endsWith('.xlsx');
+}
+
+function formatMatrixCellForCsv(cell: unknown): string {
+  if (cell === null || cell === undefined) return '';
+  if (typeof cell === 'number') return String(cell);
+  return String(cell);
+}
+
 export function detectBankSource(decodedText: string): BankSource {
   const lines = decodedText
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean)
-    .slice(0, 6);
+    .slice(0, 15);
 
   if (lines.length === 0) {
-    throw new Error('El archivo CSV está vacío.');
+    throw new Error('El archivo está vacío.');
   }
 
-  const firstCommaCols = parseDelimitedCSV(lines[0], ',')[0]?.map((c) =>
-    c.trim().toLowerCase()
-  );
-  if (
-    firstCommaCols &&
-    firstCommaCols.includes('date') &&
-    firstCommaCols.includes('type') &&
-    firstCommaCols.includes('amount') &&
-    firstCommaCols.includes('transaction_id')
-  ) {
+  const firstCommaCols = parseDelimitedCSV(lines[0], ',')[0];
+  if (firstCommaCols && isTradeRepublicHeaderRow(firstCommaCols)) {
     return 'trade_republic';
   }
 
   for (const line of lines) {
-    const semiCols = line.split(';').map((c) => normalizeText(c));
-    if (
-      semiCols.includes('CONCEPTO') &&
-      semiCols.includes('FECHA') &&
-      semiCols.includes('IMPORTE') &&
-      semiCols.includes('SALDO DISPONIBLE')
-    ) {
-      return 'imaginbank';
+    for (const sep of [';', ',', '\t'] as const) {
+      const cols = line.split(sep);
+      if (isSabadellHeaderRow(cols)) return 'sabadell';
+      if (sep === ';' && isImaginHeaderRow(cols)) return 'imaginbank';
     }
   }
 
   throw new Error(
-    'Formato CSV no reconocido. Sube un extracto de Trade Republic o de imaginBank.'
+    'Formato no reconocido. Sube un extracto de Trade Republic, imaginBank o Banco Sabadell (.csv, .xls o .xlsx).'
   );
 }
 
@@ -282,23 +418,79 @@ export async function parseBankCsvFile(
   options: {
     categories: Category[];
     ownIbans: string[];
+    ownNames?: string[];
     profileFullName: string;
   }
 ): Promise<{
   source: BankSource;
   rows: ParsedBankRow[];
   detectedOwnIbans: string[];
+  detectedOwnNames: string[];
 }> {
   const buffer = await file.arrayBuffer();
+
+  if (isBinarySpreadsheetBuffer(buffer, file.name)) {
+    const XLSX = await import('xlsx');
+    const workbook = XLSX.read(buffer, { type: 'array', cellDates: false });
+
+    for (const sheetName of workbook.SheetNames) {
+      const sheet = workbook.Sheets[sheetName];
+      if (!sheet) continue;
+      const matrix = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
+        header: 1,
+        raw: true,
+        defval: '',
+      });
+      const sampleRows = matrix.slice(0, 25).map((r) => r.map(formatMatrixCellForCsv));
+
+      if (sampleRows.some(isSabadellHeaderRow)) {
+        return parseSabadellMatrix(matrix, file.name, options);
+      }
+      if (sampleRows[0] && isTradeRepublicHeaderRow(sampleRows[0])) {
+        const csvText = matrix
+          .map((r) =>
+            r
+              .map((c) => `"${formatMatrixCellForCsv(c).replace(/"/g, '""')}"`)
+              .join(',')
+          )
+          .join('\n');
+        return {
+          source: 'trade_republic',
+          rows: parseTradeRepublicCSV(csvText, file.name, options),
+          detectedOwnIbans: [],
+          detectedOwnNames: [],
+        };
+      }
+      if (sampleRows.some(isImaginHeaderRow)) {
+        const semiText = matrix
+          .map((r) => r.map((c) => formatMatrixCellForCsv(c).replace(/;/g, ' ')).join(';'))
+          .join('\n');
+        const imgRes = parseImaginBankCSV(semiText, file.name, options);
+        return { ...imgRes, detectedOwnNames: [] };
+      }
+    }
+
+    throw new Error(
+      `Formato Excel no reconocido en "${file.name}". Sube un extracto válido de Banco Sabadell, imaginBank o Trade Republic.`
+    );
+  }
+
   const decoded = new TextDecoder('utf-8').decode(buffer).replace(/^\uFEFF/, '');
   const source = detectBankSource(decoded);
 
   if (source === 'trade_republic') {
     const rows = parseTradeRepublicCSV(decoded, file.name, options);
-    return { source, rows, detectedOwnIbans: [] };
+    return { source, rows, detectedOwnIbans: [], detectedOwnNames: [] };
   }
 
-  return parseImaginBankCSV(decoded, file.name, options);
+  if (source === 'sabadell') {
+    const sep: ';' | ',' = decoded.includes(';') ? ';' : ',';
+    const matrix = parseDelimitedCSV(decoded, sep);
+    return parseSabadellMatrix(matrix, file.name, options);
+  }
+
+  const imgRes = parseImaginBankCSV(decoded, file.name, options);
+  return { ...imgRes, detectedOwnNames: [] };
 }
 
 function parseTradeRepublicCSV(
@@ -307,6 +499,7 @@ function parseTradeRepublicCSV(
   options: {
     categories: Category[];
     ownIbans: string[];
+    ownNames?: string[];
     profileFullName: string;
   }
 ): ParsedBankRow[] {
@@ -324,6 +517,7 @@ function parseTradeRepublicCSV(
     assetClass: col('asset_class'),
     name: col('name'),
     amount: col('amount'),
+    fee: col('fee'),
     tax: col('tax'),
     description: col('description'),
     txId: col('transaction_id'),
@@ -332,7 +526,18 @@ function parseTradeRepublicCSV(
     mcc: col('mcc_code'),
   };
 
+  let maxDateISO = '';
+  for (let i = 1; i < matrix.length; i++) {
+    const d = (matrix[i]?.[idx.date] ?? '').trim().slice(0, 10);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(d) && d > maxDateISO) {
+      maxDateISO = d;
+    }
+  }
+
   const ownIbanSet = new Set(options.ownIbans.map(normalizeIban));
+  const ownNameCandidates = [options.profileFullName, ...(options.ownNames ?? [])].filter(
+    Boolean
+  );
   const out: ParsedBankRow[] = [];
 
   for (let i = 1; i < matrix.length; i++) {
@@ -346,6 +551,8 @@ function parseTradeRepublicCSV(
     const rawName = cleanSpaces(r[idx.name] ?? '');
     const rawDesc = cleanSpaces(r[idx.description] ?? '');
     const rawAmount = parseFloat((r[idx.amount] ?? '').replace(',', '.'));
+    const rawFee =
+      idx.fee >= 0 ? parseFloat((r[idx.fee] ?? '0').replace(',', '.')) || 0 : 0;
     const rawTax = parseFloat((r[idx.tax] ?? '0').replace(',', '.')) || 0;
     const txId = (r[idx.txId] ?? '').trim();
     const counterpartyName = cleanSpaces(r[idx.counterpartyName] ?? '');
@@ -358,9 +565,14 @@ function parseTradeRepublicCSV(
       ? `tr|${txId}`
       : `tr|${dateISO}|${trType}|${rawAmount.toFixed(2)}|${i}`;
 
-    const isPending =
+    // Comercios como UBER * EATS PENDING mantienen "PENDING" incluso meses después de cobrarse;
+    // solo excluimos como pendiente si está en los últimos 5 días del extracto.
+    const hasPendingText =
       rawName.toUpperCase().includes('PENDING') ||
       rawDesc.toUpperCase().includes('PENDING');
+    const isPending =
+      hasPendingText &&
+      Math.abs(daysBetweenISO(maxDateISO || dateISO, dateISO)) <= 5;
 
     let type: TransactionType = 'expense';
     let amountSigned = rawAmount;
@@ -396,7 +608,10 @@ function parseTradeRepublicCSV(
     } else if (
       trType === 'INTEREST_PAYMENT' ||
       trType === 'BENEFITS_SAVEBACK' ||
-      trType === 'DIVIDEND'
+      trType === 'DIVIDEND' ||
+      trType === 'REFERRAL' ||
+      trType === 'REWARD' ||
+      trType === 'BONUS'
     ) {
       const net = Number((rawAmount + rawTax).toFixed(2));
       amountSigned = net;
@@ -408,8 +623,12 @@ function parseTradeRepublicCSV(
         description = 'Intereses Trade Republic';
       } else if (trType === 'BENEFITS_SAVEBACK') {
         description = rawName ? `Saveback ${rawName}` : 'Saveback Trade Republic';
-      } else {
+      } else if (trType === 'DIVIDEND') {
         description = rawName ? `Dividendo ${rawName}` : 'Dividendo Trade Republic';
+      } else {
+        description = rawName
+          ? `Bonus ${rawName} · Trade Republic`
+          : 'Bonus / Recompensa Trade Republic';
       }
     } else if (
       trType === 'TRANSFER_INBOUND' ||
@@ -424,7 +643,7 @@ function parseTradeRepublicCSV(
         counterpartyIban,
         counterpartyName || rawName,
         ownIbanSet,
-        options.profileFullName
+        ownNameCandidates
       );
 
       if (rawAmount >= 0) {
@@ -517,6 +736,40 @@ function parseTradeRepublicCSV(
         isOwnCounterparty: isOwn,
       },
     });
+
+    // Trade Republic cobra 1,00 € aparte en compras/ventas puntuales en la columna "fee"
+    if ((trType === 'BUY' || trType === 'SELL') && rawFee < -0.005) {
+      const feeAmount = Number(Math.abs(rawFee).toFixed(2));
+      const feeExternalRef = `${externalRef}|fee`;
+      out.push({
+        id: `tr-${i}-${feeExternalRef}`,
+        source: 'trade_republic',
+        sourceLabel: 'Trade Republic',
+        filename,
+        dateISO,
+        rawConcept: `Comisión ${rawName || 'Trade Republic'}`,
+        description: rawName
+          ? `Comisión compra ${rawName}`
+          : 'Comisión Trade Republic',
+        amountSigned: -feeAmount,
+        amount: feeAmount,
+        type: 'expense',
+        categoryId: resolveCategoryId(options.categories, 'expense', 'Otros gastos'),
+        suggestedCategoryName: 'Otros gastos',
+        paymentMethod: 'Transferencia',
+        isFixed: false,
+        externalRef: feeExternalRef,
+        needsReview: false,
+        skipReason: isPending ? 'pending' : null,
+        skipLabel: isPending ? 'Pendiente de liquidar' : null,
+        selected: !isPending && feeAmount > 0,
+        meta: {
+          trType: `${trType}_FEE`,
+          assetClass: assetClass || undefined,
+          isPending: isPending || undefined,
+        },
+      });
+    }
   }
 
   return out;
@@ -822,26 +1075,426 @@ function markImaginPreauthorizations(
   }
 }
 
+function stripSabadellCardPrefix(rawConcept: string): string {
+  return cleanSpaces(
+    rawConcept
+      .replace(
+        /^(?:ANUL\s+COMPRA\s+TARJ\.|COMPRA\s+TARJ\.|DEVOLUCION(?:\s+TAR\.)?)\s*[0-9X*]*\s*/i,
+        ''
+      )
+      .replace(/^\d{2}\.\d{2}\s+/, '')
+      .replace(/\s+PENDING$/i, '')
+  );
+}
+
+function cleanSabadellTitleCaseConcept(rawConcept: string): string {
+  return cleanSpaces(rawConcept.replace(/^NOMINA(?:\s+DE)?\s+/i, 'Nómina · '));
+}
+
+function parseSabadellMatrix(
+  matrix: unknown[][],
+  filename: string,
+  options: {
+    categories: Category[];
+    ownIbans: string[];
+    ownNames?: string[];
+    profileFullName: string;
+  }
+): {
+  source: BankSource;
+  rows: ParsedBankRow[];
+  detectedOwnIbans: string[];
+  detectedOwnNames: string[];
+} {
+  let headerIdx = -1;
+  const detectedOwnIbans: string[] = [];
+  let detectedHolderName = '';
+
+  for (let i = 0; i < Math.min(matrix.length, 25); i++) {
+    const rowStrings = (matrix[i] ?? []).map((c) => formatMatrixCellForCsv(c));
+    const normRow = rowStrings.map((c) => normalizeText(c));
+
+    if (normRow[0]?.startsWith('CUENTA')) {
+      for (const cell of rowStrings.slice(1)) {
+        const candidate = normalizeIban(cell);
+        if (/^[A-Z]{2}\d{10,}$/.test(candidate)) {
+          detectedOwnIbans.push(candidate);
+          break;
+        }
+      }
+    }
+
+    if (normRow[0]?.startsWith('TITULAR') && rowStrings[1]) {
+      const cleanedHolder = cleanSpaces(rowStrings[1].replace(/\*/g, ' '));
+      if (cleanedHolder.length >= 3) detectedHolderName = cleanedHolder;
+    }
+
+    if (isSabadellHeaderRow(rowStrings)) {
+      headerIdx = i;
+      break;
+    }
+  }
+
+  if (headerIdx === -1 || headerIdx + 1 >= matrix.length) {
+    throw new Error(
+      `No se encontró la cabecera esperada de Banco Sabadell en "${filename}".`
+    );
+  }
+
+  const headers = (matrix[headerIdx] ?? []).map((h) =>
+    normalizeText(formatMatrixCellForCsv(h))
+  );
+  const idxDate = headers.findIndex(
+    (h) => h === 'F. OPERATIVA' || h === 'FECHA OPERATIVA' || h === 'F. VALOR'
+  );
+  const idxConcept = headers.indexOf('CONCEPTO');
+  const idxAmount = headers.indexOf('IMPORTE');
+  const idxBalance = headers.findIndex(
+    (h) => h === 'SALDO' || h === 'SALDO DISPONIBLE'
+  );
+  const idxRef1 = headers.indexOf('REFERENCIA 1');
+  const idxRef2 = headers.indexOf('REFERENCIA 2');
+
+  if (idxDate < 0 || idxConcept < 0 || idxAmount < 0) {
+    throw new Error(`Faltan columnas obligatorias de Sabadell en "${filename}".`);
+  }
+
+  const occurrenceCounter = new Map<string, number>();
+  const rawRows: ParsedBankRow[] = [];
+
+  for (let i = headerIdx + 1; i < matrix.length; i++) {
+    const r = matrix[i] ?? [];
+    const dateISO = parseFlexibleDateToISO(r[idxDate]);
+    const rawConcept = cleanSpaces(formatMatrixCellForCsv(r[idxConcept]));
+    const amountSigned = parseFlexibleAmount(r[idxAmount]);
+    const parsedBalance =
+      idxBalance >= 0 ? parseFlexibleAmount(r[idxBalance]) : NaN;
+    const balanceAfter = isNaN(parsedBalance) ? undefined : parsedBalance;
+
+    if (!dateISO || !rawConcept || isNaN(amountSigned)) continue;
+
+    const ref1 = idxRef1 >= 0 ? cleanSpaces(formatMatrixCellForCsv(r[idxRef1])) : '';
+    const ref2 = idxRef2 >= 0 ? cleanSpaces(formatMatrixCellForCsv(r[idxRef2])) : '';
+    const normConcept = normalizeText(rawConcept);
+    const balKey =
+      balanceAfter !== undefined
+        ? balanceAfter.toFixed(2)
+        : cleanSpaces(`${ref1}|${ref2}`) || 'nb';
+    const baseKey = `sbd|${dateISO}|${amountSigned.toFixed(2)}|${balKey}|${normConcept}`;
+    const count = (occurrenceCounter.get(baseKey) ?? 0) + 1;
+    occurrenceCounter.set(baseKey, count);
+    const externalRef = count === 1 ? baseKey : `${baseKey}#${count}`;
+
+    const amount = Number(Math.abs(amountSigned).toFixed(2));
+    let type: TransactionType = amountSigned >= 0 ? 'income' : 'expense';
+    let description = rawConcept;
+    let suggestedCategoryName = amountSigned >= 0 ? 'Otros ingresos' : 'Otros gastos';
+    let paymentMethod = 'Tarjeta';
+    let isFixed = false;
+    let needsReview = false;
+    let skipReason: SkipReason | null = null;
+    let skipLabel: string | null = null;
+    let isInternalDirection: 'inbound' | 'outbound' | undefined;
+    let isOwn = false;
+    let counterpartyName = '';
+
+    if (normConcept.startsWith('NOMINA')) {
+      type = 'income';
+      paymentMethod = 'Transferencia';
+      suggestedCategoryName = 'Nómina';
+      description = cleanSabadellTitleCaseConcept(rawConcept);
+    } else if (
+      normConcept.startsWith('SUBSIDIO DESEMPLEO') ||
+      normConcept.startsWith('PREST. DESEMPLEO') ||
+      normConcept.startsWith('TRANSFERENCIA DEVOLUCIONES TRIBUTARIAS') ||
+      normConcept.startsWith('DEVOLUCION HACIENDA')
+    ) {
+      type = 'income';
+      paymentMethod = 'Transferencia';
+      suggestedCategoryName = 'Otros ingresos';
+      if (normConcept.startsWith('SUBSIDIO DESEMPLEO')) {
+        description = 'Subsidio desempleo (SEPE)';
+      } else if (normConcept.includes('TRIBUTARIAS') || normConcept.includes('HACIENDA')) {
+        description = 'Devolución Agencia Tributaria';
+      }
+    } else if (normConcept.startsWith('BONIFIC. COMISION')) {
+      type = amountSigned >= 0 ? 'refund' : 'expense';
+      paymentMethod = 'Transferencia';
+      suggestedCategoryName = 'Otros gastos';
+      description = 'Bonificación comisión cuenta';
+    } else if (normConcept.startsWith('INTERESES Y/O COMISIONES')) {
+      type = amountSigned >= 0 ? 'income' : 'expense';
+      paymentMethod = 'Transferencia';
+      suggestedCategoryName = amountSigned >= 0 ? 'Otros ingresos' : 'Otros gastos';
+      description =
+        amountSigned >= 0 ? 'Intereses cuenta' : 'Comisión / intereses cuenta';
+    } else if (normConcept.startsWith('INGRESO EFECTIVO')) {
+      type = 'income';
+      paymentMethod = 'Efectivo';
+      suggestedCategoryName = 'Otros ingresos';
+      description = 'Ingreso efectivo cajero';
+      needsReview = true;
+    } else if (normConcept.startsWith('REINTEGRO CAJERO')) {
+      type = 'expense';
+      paymentMethod = 'Efectivo';
+      suggestedCategoryName = 'Otros gastos';
+      description = 'Retirada en cajero (efectivo)';
+    } else if (normConcept.startsWith('ENVIO DE INSTANT MONEY')) {
+      type = 'expense';
+      paymentMethod = 'Efectivo';
+      suggestedCategoryName = 'Otros gastos';
+      description = 'Instant Money (cajero/efectivo)';
+    } else if (normConcept.startsWith('COMISION ') || normConcept.startsWith('COMISIÓN ')) {
+      type = 'expense';
+      paymentMethod = 'Transferencia';
+      suggestedCategoryName = 'Otros gastos';
+    } else if (normConcept.startsWith('ABONO BIZUM')) {
+      type = 'refund';
+      paymentMethod = 'Bizum';
+      suggestedCategoryName = 'Otros gastos';
+      description = cleanSpaces(rawConcept.replace(/^ABONO BIZUM(?:\s+DE)?\s+/i, 'Bizum de '));
+      needsReview = true;
+    } else if (normConcept.startsWith('PAGO BIZUM')) {
+      type = 'expense';
+      paymentMethod = 'Bizum';
+      suggestedCategoryName = 'Otros gastos';
+      description = cleanSpaces(rawConcept.replace(/^PAGO BIZUM\s+/i, 'Bizum a '));
+      needsReview = true;
+    } else if (normConcept.startsWith('COMPRA BIZUM')) {
+      const merchant = cleanSpaces(rawConcept.replace(/^COMPRA BIZUM\s+/i, ''));
+      paymentMethod = 'Bizum';
+      type = amountSigned > 0 ? 'refund' : 'expense';
+      description = merchant || rawConcept;
+      suggestedCategoryName = classifyMerchantCategory(merchant || rawConcept);
+      if (suggestedCategoryName === 'Otros gastos') needsReview = true;
+    } else if (normConcept.startsWith('PARA AHORRO SABADELL')) {
+      type = amountSigned >= 0 ? 'refund' : 'expense';
+      paymentMethod = 'Transferencia';
+      suggestedCategoryName = 'Otros gastos';
+      description = 'Hucha / Ahorro Sabadell';
+      isInternalDirection = amountSigned < 0 ? 'outbound' : 'inbound';
+      skipReason = 'internal_transfer';
+      skipLabel = 'Traspaso interno (Hucha Sabadell)';
+      needsReview = false;
+    } else if (normConcept.startsWith('TRASPASO')) {
+      type = amountSigned >= 0 ? 'refund' : 'expense';
+      paymentMethod = 'Transferencia';
+      suggestedCategoryName = 'Otros gastos';
+      isInternalDirection = amountSigned < 0 ? 'outbound' : 'inbound';
+      const cleanedTr = cleanSpaces(
+        rawConcept.replace(/\s+[A-Z0-9]{14,}$/i, '')
+      );
+      description =
+        amountSigned < 0
+          ? cleanedTr.replace(/^TRASPASO A\s+/i, 'Traspaso a ')
+          : cleanedTr.replace(/^TRASPASO\s+/i, 'Traspaso desde ');
+      skipReason = 'internal_transfer';
+      skipLabel = 'Traspaso interno (subcuenta Sabadell)';
+      needsReview = false;
+    } else if (
+      normConcept.startsWith('TRANSFERENCIA') ||
+      normConcept.startsWith('ABONO TRANSFERENCIA')
+    ) {
+      paymentMethod = 'Transferencia';
+      isInternalDirection = amountSigned < 0 ? 'outbound' : 'inbound';
+      counterpartyName = cleanSpaces(
+        rawConcept.replace(
+          /^(?:ABONO\s+TRANSFERENCIA(?:\s+DE)?|TRANSFERENCIA(?:\s+DE|\s+A)?)\s+/i,
+          ''
+        )
+      );
+      isOwn = isOwnCounterparty(
+        '',
+        counterpartyName,
+        new Set(options.ownIbans.map(normalizeIban)),
+        [options.profileFullName, detectedHolderName, ...(options.ownNames ?? [])].filter(
+          Boolean
+        )
+      );
+      if (amountSigned >= 0) {
+        type = 'income';
+        suggestedCategoryName = 'Otros ingresos';
+        description = counterpartyName
+          ? `Transferencia de ${counterpartyName}`
+          : rawConcept;
+      } else {
+        type = 'expense';
+        suggestedCategoryName = 'Otros gastos';
+        description = counterpartyName
+          ? `Transferencia a ${counterpartyName}`
+          : rawConcept;
+      }
+      needsReview = true;
+    } else if (normConcept.startsWith('PRESTAMOS')) {
+      type = amountSigned >= 0 ? 'refund' : 'expense';
+      paymentMethod = 'Domiciliación';
+      suggestedCategoryName = 'Otros gastos';
+      isFixed = normConcept.includes('ADEUDO CUOTA');
+      needsReview = true;
+    } else if (normConcept.startsWith('IMPUESTOS')) {
+      type = amountSigned >= 0 ? 'refund' : 'expense';
+      paymentMethod = 'Transferencia';
+      suggestedCategoryName = 'Otros gastos';
+      needsReview = true;
+    } else if (normConcept.startsWith('ADEUDO RECIBO')) {
+      const merchant = cleanSpaces(rawConcept.replace(/^ADEUDO RECIBO\s+/i, ''));
+      type = 'expense';
+      paymentMethod = 'Domiciliación';
+      description = merchant ? `Recibo · ${merchant}` : rawConcept;
+      suggestedCategoryName = classifyMerchantCategory(merchant || rawConcept);
+      if (suggestedCategoryName === 'Otros gastos') needsReview = true;
+    } else if (normConcept.startsWith('ANUL COMPRA TARJ')) {
+      const merchant = stripSabadellCardPrefix(rawConcept);
+      type = 'refund';
+      paymentMethod = 'Tarjeta';
+      description = merchant ? `Anulación · ${merchant}` : rawConcept;
+      suggestedCategoryName = classifyMerchantCategory(merchant || rawConcept);
+      if (suggestedCategoryName === 'Otros gastos') needsReview = true;
+    } else if (normConcept.startsWith('ANUL.') || normConcept.startsWith('ANULACION')) {
+      type = amountSigned >= 0 ? 'refund' : 'expense';
+      paymentMethod =
+        normConcept.includes('CAJERO') || normConcept.includes('INSTANT MONEY')
+          ? 'Efectivo'
+          : 'Tarjeta';
+      suggestedCategoryName = 'Otros gastos';
+      description = cleanSpaces(rawConcept.replace(/^ANUL\.?(?:ACION)?(?:\s+DE)?\s*/i, 'Anulación · '));
+      needsReview = true;
+    } else if (normConcept.startsWith('DEVOLUCION')) {
+      const merchant = stripSabadellCardPrefix(rawConcept);
+      type = 'refund';
+      paymentMethod = 'Tarjeta';
+      description = merchant ? `Devolución · ${merchant}` : rawConcept;
+      suggestedCategoryName = classifyMerchantCategory(merchant || rawConcept);
+      if (suggestedCategoryName === 'Otros gastos') needsReview = true;
+    } else if (normConcept.startsWith('COMPRA TARJ')) {
+      const merchant = stripSabadellCardPrefix(rawConcept);
+      paymentMethod = 'Tarjeta';
+      type = amountSigned > 0 ? 'refund' : 'expense';
+      description = merchant || rawConcept;
+      suggestedCategoryName = classifyMerchantCategory(merchant || rawConcept);
+      if (suggestedCategoryName === 'Otros gastos') needsReview = true;
+    } else {
+      paymentMethod = normConcept.includes('TRANSFER') ? 'Transferencia' : 'Tarjeta';
+      type = amountSigned > 0 ? 'income' : 'expense';
+      suggestedCategoryName =
+        amountSigned > 0 ? 'Otros ingresos' : classifyMerchantCategory(rawConcept);
+      if (amountSigned <= 0 && suggestedCategoryName === 'Otros gastos') {
+        needsReview = true;
+      }
+    }
+
+    const categoryId = resolveCategoryId(
+      options.categories,
+      type,
+      suggestedCategoryName
+    );
+
+    rawRows.push({
+      id: `sbd-${i}-${externalRef}`,
+      source: 'sabadell',
+      sourceLabel: 'Banco Sabadell',
+      filename,
+      dateISO,
+      rawConcept,
+      description,
+      amountSigned,
+      amount,
+      type,
+      categoryId,
+      suggestedCategoryName,
+      paymentMethod,
+      isFixed,
+      externalRef,
+      needsReview,
+      skipReason,
+      skipLabel,
+      selected: skipReason === null && amount > 0,
+      meta: {
+        accountIban: detectedOwnIbans[0],
+        accountHolderName: detectedHolderName || undefined,
+        counterpartyName: counterpartyName || undefined,
+        balanceAfter,
+        rawIndex: i,
+        isInternalDirection,
+        isOwnCounterparty: isOwn,
+      },
+    });
+  }
+
+  markSabadellCancellations(rawRows);
+
+  return {
+    source: 'sabadell',
+    rows: rawRows,
+    detectedOwnIbans,
+    detectedOwnNames: detectedHolderName ? [detectedHolderName] : [],
+  };
+}
+
+function markSabadellCancellations(rows: ParsedBankRow[]): void {
+  const consumedIds = new Set<string>();
+
+  for (const posRow of rows) {
+    if (consumedIds.has(posRow.id) || posRow.amountSigned <= 0) continue;
+    const posNorm = normalizeText(posRow.rawConcept);
+    if (!posNorm.startsWith('ANUL COMPRA TARJ')) continue;
+
+    const posMerchantTokens = normalizeText(stripSabadellCardPrefix(posRow.rawConcept))
+      .split(/[\s-]+/)
+      .filter((t) => t.length >= 3);
+
+    const matchDebit = rows.find((cand) => {
+      if (consumedIds.has(cand.id) || cand.id === posRow.id) return false;
+      if (cand.amountSigned >= 0) return false;
+      if (Math.abs(cand.amount - posRow.amount) > 0.01) return false;
+      if (Math.abs(daysBetweenISO(posRow.dateISO, cand.dateISO)) > 15) return false;
+      const candNorm = normalizeText(stripSabadellCardPrefix(cand.rawConcept));
+      return posMerchantTokens.some((tok) => candNorm.includes(tok));
+    });
+
+    if (!matchDebit) continue;
+
+    consumedIds.add(posRow.id);
+    consumedIds.add(matchDebit.id);
+
+    for (const row of [posRow, matchDebit]) {
+      row.skipReason = 'preauth_cancelled';
+      row.skipLabel = 'Compra anulada';
+      row.selected = false;
+      row.needsReview = false;
+    }
+  }
+}
+
 export function applyCrossCsvTransferMatches(
   rows: ParsedBankRow[],
   ownIbans: string[],
-  profileFullName: string
+  profileFullName: string,
+  extraOwnNames: string[] = []
 ): ParsedBankRow[] {
   const ownSet = new Set(ownIbans.map(normalizeIban));
+  const ownNamesSet = new Set<string>();
+  if (profileFullName.trim()) ownNamesSet.add(profileFullName.trim());
+  for (const name of extraOwnNames) {
+    if (name.trim()) ownNamesSet.add(name.trim());
+  }
+
   for (const r of rows) {
     if (r.meta.accountIban) ownSet.add(normalizeIban(r.meta.accountIban));
+    if (r.meta.accountHolderName) ownNamesSet.add(r.meta.accountHolderName);
   }
+  const ownNames = Array.from(ownNamesSet);
 
   const next = rows.map((r) => ({ ...r, meta: { ...r.meta } }));
 
-  // Re-evaluar si alguna transferencia de Trade Republic coincide con el IBAN extraído de imaginBank
+  // Re-evaluar si alguna transferencia entre bancos subidos coincide con IBAN o titular propios
   for (const r of next) {
     if (r.source === 'trade_republic' && r.meta.isInternalDirection) {
       const own = isOwnCounterparty(
         r.meta.counterpartyIban ?? '',
         r.meta.counterpartyName ?? '',
         ownSet,
-        profileFullName
+        ownNames
       );
       if (own && r.skipReason === null) {
         r.meta.isOwnCounterparty = true;
@@ -866,55 +1519,86 @@ export function applyCrossCsvTransferMatches(
       r.meta.isOwnCounterparty
   );
 
-  const usedTrIds = new Set<string>();
+  const usedIds = new Set<string>();
 
   const pairCrossTransfer = (
-    imgRow: ParsedBankRow,
+    rowA: ParsedBankRow,
     candidates: ParsedBankRow[],
     label: string
   ) => {
-    const trMatch = candidates
-      .filter((tr) => !usedTrIds.has(tr.id))
-      .filter((tr) => Math.abs(tr.amount - imgRow.amount) <= 0.01)
-      .filter((tr) => Math.abs(daysBetweenISO(imgRow.dateISO, tr.dateISO)) <= 4)
+    const match = candidates
+      .filter((cand) => !usedIds.has(cand.id) && cand.id !== rowA.id && cand.filename !== rowA.filename)
+      .filter((cand) => Math.abs(cand.amount - rowA.amount) <= 0.01)
+      .filter((cand) => Math.abs(daysBetweenISO(rowA.dateISO, cand.dateISO)) <= 4)
       .sort(
         (a, b) =>
-          Math.abs(daysBetweenISO(imgRow.dateISO, a.dateISO)) -
-          Math.abs(daysBetweenISO(imgRow.dateISO, b.dateISO))
+          Math.abs(daysBetweenISO(rowA.dateISO, a.dateISO)) -
+          Math.abs(daysBetweenISO(rowA.dateISO, b.dateISO))
       )[0];
 
-    if (!trMatch) return;
-    usedTrIds.add(trMatch.id);
+    if (!match) return;
+    usedIds.add(rowA.id);
+    usedIds.add(match.id);
 
-    for (const row of [imgRow, trMatch]) {
+    for (const row of [rowA, match]) {
       row.skipReason = 'internal_transfer';
       row.skipLabel = label;
       row.selected = false;
       row.needsReview = false;
+      row.meta.pairedInCurrentBatch = true;
     }
   };
 
-  for (const imgRow of next) {
-    if (imgRow.source !== 'imaginbank' || imgRow.isFixed) continue;
-    const norm = normalizeText(imgRow.rawConcept);
+  for (const row of next) {
+    if ((row.source !== 'imaginbank' && row.source !== 'sabadell') || row.isFixed) continue;
+    if (usedIds.has(row.id)) continue;
+    const norm = normalizeText(row.rawConcept);
+    const shortBank = row.source === 'imaginbank' ? 'imagin' : 'Sabadell';
 
-    if (imgRow.amountSigned < 0) {
+    if (row.amountSigned < 0) {
       const isOutgoingTransfer =
+        row.meta.isInternalDirection === 'outbound' ||
         norm.startsWith('PAGO TRANSFERENCIAS') ||
         norm.startsWith('TRANSFER') ||
+        norm.startsWith('TRASPASO') ||
         norm.includes('TRADE');
       if (isOutgoingTransfer) {
-        pairCrossTransfer(imgRow, trInbound, 'Traspaso interno (imagin → TR)');
+        pairCrossTransfer(row, trInbound, `Traspaso interno (${shortBank} → TR)`);
       }
-    } else if (imgRow.amountSigned > 0) {
+    } else if (row.amountSigned > 0) {
       const isIncomingTransfer =
+        row.meta.isInternalDirection === 'inbound' ||
         norm.startsWith('TRANSFER INMEDIATA') ||
         norm.startsWith('TRANSF. A SU FAVOR') ||
-        norm.startsWith('PAGO TRANSFERENCIAS');
+        norm.startsWith('ABONO TRANSFERENCIA') ||
+        norm.startsWith('PAGO TRANSFERENCIAS') ||
+        norm.startsWith('TRASPASO');
       if (isIncomingTransfer) {
-        pairCrossTransfer(imgRow, trOutbound, 'Traspaso interno (TR → imagin)');
+        pairCrossTransfer(row, trOutbound, `Traspaso interno (TR → ${shortBank})`);
       }
     }
+  }
+
+  // Cruzar también traspasos/transferencias entre otros dos extractos distintos (ej. Sabadell ↔ imaginBank o 2 cuentas Sabadell)
+  const otherOutbound = next.filter(
+    (r) =>
+      !usedIds.has(r.id) &&
+      r.skipReason === null &&
+      r.source !== 'trade_republic' &&
+      r.amountSigned < 0 &&
+      r.meta.isInternalDirection === 'outbound'
+  );
+  const otherInbound = next.filter(
+    (r) =>
+      !usedIds.has(r.id) &&
+      r.skipReason === null &&
+      r.source !== 'trade_republic' &&
+      r.amountSigned > 0 &&
+      r.meta.isInternalDirection === 'inbound'
+  );
+  for (const outRow of otherOutbound) {
+    if (usedIds.has(outRow.id)) continue;
+    pairCrossTransfer(outRow, otherInbound, 'Traspaso interno entre cuentas');
   }
 
   return next;
@@ -980,7 +1664,9 @@ export function applyDatabaseDeduplication(
   rows: ParsedBankRow[],
   existingTransactions: Transaction[],
   recurringRules: RecurringRule[],
-  splitContext: SplitMatchContext | null
+  splitContext: SplitMatchContext | null,
+  ownNames: string[] = [],
+  profileFullName = ''
 ): ParsedBankRow[] {
   const existingByExternalRef = new Map<string, Transaction>();
   for (const t of existingTransactions) {
@@ -1045,8 +1731,57 @@ export function applyDatabaseDeduplication(
       return updated;
     }
 
-    // Respetar exclusiones técnicas previas (pendiente, preautorización, traspaso interno)
-    if (updated.skipReason !== null) {
+    // Respetar exclusiones técnicas previas (pendiente, preautorización, traspaso interno),
+    // salvo que una transferencia propia de Trade Republic tenga su pareja SIN omitir ya en BD:
+    // en ese caso compensamos esa pata previa para no descuadrar la liquidez total.
+    if (
+      updated.skipReason === 'internal_transfer' &&
+      updated.source === 'trade_republic' &&
+      updated.meta.isInternalDirection &&
+      !updated.meta.pairedInCurrentBatch
+    ) {
+      const ownCandidates = [profileFullName, ...ownNames].filter(Boolean);
+      const wantOppositeType: TransactionType =
+        updated.meta.isInternalDirection === 'inbound' ? 'expense' : 'income';
+      const dbCounterLeg = existingTransactions
+        .filter((t) => !usedExistingTxIds.has(t.id))
+        .filter((t) => {
+          const ref = t.external_ref ?? '';
+          if (!ref.startsWith('sbd|') && !ref.startsWith('img|')) return false;
+          if (t.type !== wantOppositeType) return false;
+          if (Math.abs(Number(t.amount) - updated.amount) > 0.01) return false;
+          if (Math.abs(daysBetweenISO(updated.dateISO, t.transaction_date)) > 4) {
+            return false;
+          }
+          const normDesc = normalizeText(t.description);
+          const normRef = normalizeText(ref);
+          const looksTransfer =
+            normDesc.includes('TRANSFER') ||
+            normDesc.includes('TRASPASO') ||
+            normRef.includes('TRANSFER') ||
+            normRef.includes('TRASPASO');
+          if (!looksTransfer) return false;
+          return (
+            isOwnCounterparty('', t.description, new Set(), ownCandidates) ||
+            isOwnCounterparty('', ref, new Set(), ownCandidates)
+          );
+        })
+        .sort(
+          (a, b) =>
+            Math.abs(daysBetweenISO(updated.dateISO, a.transaction_date)) -
+            Math.abs(daysBetweenISO(updated.dateISO, b.transaction_date))
+        )[0];
+
+      if (dbCounterLeg) {
+        usedExistingTxIds.add(dbCounterLeg.id);
+        updated.skipReason = null;
+        updated.skipLabel = null;
+        updated.selected = true;
+        updated.needsReview = false;
+      } else {
+        return updated;
+      }
+    } else if (updated.skipReason !== null) {
       return updated;
     }
 

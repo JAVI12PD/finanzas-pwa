@@ -282,6 +282,7 @@ export function Planning({
                   <option value="">Cualquier banco</option>
                   <option value="imaginbank">Solo imaginBank</option>
                   <option value="trade_republic">Solo Trade Republic</option>
+                  <option value="sabadell">Solo Banco Sabadell</option>
                 </select>
               </div>
 
@@ -377,6 +378,8 @@ export function Planning({
                           <span className="text-[11px] px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-300">
                             {rule.source_filter === 'trade_republic'
                               ? 'Trade Republic'
+                              : rule.source_filter === 'sabadell'
+                              ? 'Banco Sabadell'
                               : 'imaginBank'}
                           </span>
                         )}

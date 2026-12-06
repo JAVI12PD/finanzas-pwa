@@ -30,9 +30,11 @@ import {
   applyDatabaseDeduplication,
   applyUserImportRules,
   getSavedOwnIbans,
+  getSavedOwnNames,
   parseBankCsvFile,
   resolveCategoryId,
   saveOwnIbans,
+  saveOwnNames,
   type BankSource,
   type ParsedBankRow,
 } from '../lib/bankImport';
@@ -49,6 +51,7 @@ interface LoadedFileEntry {
   source: BankSource;
   rawRows: ParsedBankRow[];
   detectedIbans: string[];
+  detectedNames: string[];
 }
 
 type PeriodMode = 'month' | 'since' | 'all';
@@ -97,6 +100,27 @@ const TYPE_OPTIONS: { value: TransactionType; label: string }[] = [
   { value: 'income', label: 'Ingreso' },
   { value: 'investment', label: 'Inversión' },
 ];
+
+const BANK_META: Record<
+  BankSource,
+  { label: string; short: string; badgeClass: string }
+> = {
+  trade_republic: {
+    label: 'Trade Republic',
+    short: 'TR',
+    badgeClass: 'bg-sky-500/20 text-sky-300',
+  },
+  imaginbank: {
+    label: 'imaginBank',
+    short: 'IMG',
+    badgeClass: 'bg-indigo-500/20 text-indigo-300',
+  },
+  sabadell: {
+    label: 'Banco Sabadell',
+    short: 'SBD',
+    badgeClass: 'bg-cyan-500/20 text-cyan-300',
+  },
+};
 
 export function BankImportModal({
   open,
@@ -185,10 +209,17 @@ export function BankImportModal({
     ];
     if (allIbans.length > 0) saveOwnIbans(allIbans, userId);
 
+    const allNames = [
+      ...getSavedOwnNames(userId),
+      ...files.flatMap((f) => f.detectedNames),
+    ];
+    if (allNames.length > 0) saveOwnNames(allNames, userId);
+
     const afterCrossCsv = applyCrossCsvTransferMatches(
       combinedRaw,
       allIbans,
-      profileFullName
+      profileFullName,
+      allNames
     );
     const afterUserRules = applyUserImportRules(
       afterCrossCsv,
@@ -199,7 +230,9 @@ export function BankImportModal({
       afterUserRules,
       existingTransactions,
       recurringRules,
-      ctx
+      ctx,
+      allNames,
+      profileFullName
     );
 
     deduped.sort((a, b) => b.dateISO.localeCompare(a.dateISO));
@@ -327,46 +360,78 @@ export function BankImportModal({
       periodLabel = `hasta ${formatDateES(maxDate)}`;
     }
 
-    // 1. Saldo imaginBank al cierre del periodo (CSV va de más reciente a más antiguo)
-    let imaginClosingBalance: number | null = null;
-    let imaginBalanceDate: string | null = null;
-    const imaginFiles = loadedFiles.filter((f) => f.source === 'imaginbank');
-    if (imaginFiles.length > 0) {
+    // 1. Saldos de cierre de cuentas bancarias con saldo por apunte (imaginBank, Banco Sabadell)
+    // Agrupamos por cuenta (IBAN o entidad) para no sumar varios tramos de la misma cuenta.
+    const closingByAccount = new Map<
+      string,
+      {
+        key: string;
+        label: string;
+        balance: number;
+        dateISO: string;
+      }
+    >();
+
+    for (const file of loadedFiles) {
+      if (file.source !== 'imaginbank' && file.source !== 'sabadell') continue;
+      const isNewestFirst =
+        file.rawRows.length < 2 ||
+        file.rawRows[0].dateISO >= file.rawRows[file.rawRows.length - 1].dateISO;
       let bestRow: ParsedBankRow | null = null;
-      for (const file of imaginFiles) {
-        const isNewestFirst =
-          file.rawRows.length < 2 ||
-          file.rawRows[0].dateISO >= file.rawRows[file.rawRows.length - 1].dateISO;
-        for (const r of file.rawRows) {
-          if (r.dateISO > periodEndISO || r.meta.balanceAfter === undefined) {
-            continue;
-          }
-          if (!bestRow || r.dateISO > bestRow.dateISO) {
+      for (const r of file.rawRows) {
+        if (r.dateISO > periodEndISO || r.meta.balanceAfter === undefined) {
+          continue;
+        }
+        if (!bestRow || r.dateISO > bestRow.dateISO) {
+          bestRow = r;
+        } else if (r.dateISO === bestRow.dateISO) {
+          const curIdx = r.meta.rawIndex ?? 0;
+          const bestIdx = bestRow.meta.rawIndex ?? 0;
+          if (isNewestFirst ? curIdx < bestIdx : curIdx > bestIdx) {
             bestRow = r;
-          } else if (r.dateISO === bestRow.dateISO) {
-            const curIdx = r.meta.rawIndex ?? 0;
-            const bestIdx = bestRow.meta.rawIndex ?? 0;
-            if (isNewestFirst ? curIdx < bestIdx : curIdx > bestIdx) {
-              bestRow = r;
-            }
           }
         }
       }
       if (bestRow && bestRow.meta.balanceAfter !== undefined) {
-        imaginClosingBalance = Number(bestRow.meta.balanceAfter.toFixed(2));
-        imaginBalanceDate = bestRow.dateISO;
+        const accountKey = file.detectedIbans[0] || file.source;
+        const prev = closingByAccount.get(accountKey);
+        if (!prev || bestRow.dateISO >= prev.dateISO) {
+          closingByAccount.set(accountKey, {
+            key: accountKey,
+            label: BANK_META[file.source].label,
+            balance: Number(bestRow.meta.balanceAfter.toFixed(2)),
+            dateISO: bestRow.dateISO,
+          });
+        }
       }
     }
 
-    // 2. Efectivo Trade Republic (automático si el CSV empieza <= 2026-06-01)
+    const bankClosingAccounts = Array.from(closingByAccount.values());
+
+    const bankAccountsTotal =
+      bankClosingAccounts.length > 0
+        ? Number(
+            bankClosingAccounts
+              .reduce((acc, item) => acc + item.balance, 0)
+              .toFixed(2)
+          )
+        : null;
+
+    // 2. Efectivo Trade Republic (automático si el CSV incluye histórico completo o empieza con ingreso inicial)
     const trRawRows = loadedFiles
       .filter((f) => f.source === 'trade_republic')
       .flatMap((f) => f.rawRows);
-    let trMinDate = '';
+    const hasTrFile = trRawRows.length > 0;
+    let oldestTrRow: ParsedBankRow | null = null;
     for (const r of trRawRows) {
-      if (!trMinDate || r.dateISO < trMinDate) trMinDate = r.dateISO;
+      if (!oldestTrRow || r.dateISO < oldestTrRow.dateISO) {
+        oldestTrRow = r;
+      }
     }
-    const trHasFullHistory = trRawRows.length > 0 && trMinDate <= '2026-06-01';
+    const trMinDate = oldestTrRow?.dateISO ?? '';
+    const trHasFullHistory =
+      trRawRows.length > 0 &&
+      (trMinDate <= '2026-06-01' || oldestTrRow?.meta.isInternalDirection === 'inbound');
     let autoTrCash: number | null = null;
     let trPendingSum = 0;
     for (const r of trRawRows) {
@@ -386,7 +451,7 @@ export function BankImportModal({
       autoTrCash = Number(sum.toFixed(2));
     }
 
-    // 3. Balance neto en grupos sincronizados con este workspace (ej. Aguacate) hasta cierre
+    // 3. Balance neto en grupos sincronizados con este workspace hasta cierre
     const { netBalance: syncedGroupsBalance, groupNames: syncedNames } =
       calculateSyncedGroupsBalance(splitContext, periodEndISO);
 
@@ -417,8 +482,9 @@ export function BankImportModal({
     return {
       periodEndISO,
       periodLabel,
-      imaginClosingBalance,
-      imaginBalanceDate,
+      bankClosingAccounts,
+      bankAccountsTotal,
+      hasTrFile,
       trHasFullHistory,
       autoTrCash,
       trPendingSum,
@@ -450,15 +516,17 @@ export function BankImportModal({
   const trCashValue =
     trCashDisplay.trim() !== '' && Number.isFinite(parsedTrCash)
       ? Number(parsedTrCash.toFixed(2))
+      : reconciliationMeta && !reconciliationMeta.hasTrFile
+      ? 0
       : null;
 
   const realCashTotal =
     reconciliationMeta &&
-    reconciliationMeta.imaginClosingBalance !== null &&
+    reconciliationMeta.bankAccountsTotal !== null &&
     trCashValue !== null
       ? Number(
           (
-            reconciliationMeta.imaginClosingBalance +
+            reconciliationMeta.bankAccountsTotal +
             trCashValue +
             reconciliationMeta.syncedGroupsBalance
           ).toFixed(2)
@@ -551,12 +619,14 @@ export function BankImportModal({
 
     try {
       const savedIbans = getSavedOwnIbans(userId);
+      const savedNames = getSavedOwnNames(userId);
       const parsedEntries: LoadedFileEntry[] = [];
 
       for (const file of fileList) {
         const parsed = await parseBankCsvFile(file, {
           categories,
           ownIbans: savedIbans,
+          ownNames: savedNames,
           profileFullName,
         });
         parsedEntries.push({
@@ -565,6 +635,7 @@ export function BankImportModal({
           source: parsed.source,
           rawRows: parsed.rows,
           detectedIbans: parsed.detectedOwnIbans,
+          detectedNames: parsed.detectedOwnNames,
         });
       }
 
@@ -716,7 +787,7 @@ export function BankImportModal({
               Importar extractos bancarios ({workspaceName})
             </h2>
             <p className="text-[11px] text-slate-400 mt-0.5">
-              Compatible con Trade Republic e imaginBank. Detecta grupos compartidos, fijos y duplicados.
+              Compatible con Trade Republic, imaginBank y Banco Sabadell (.csv, .xls, .xlsx). Detecta grupos compartidos, fijos y duplicados.
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -785,19 +856,19 @@ export function BankImportModal({
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div className="text-xs text-slate-300">
                     <p className="font-semibold text-white">
-                      Sube uno o ambos extractos CSV a la vez
+                      Sube uno o varios extractos bancarios (.csv, .xls o .xlsx)
                     </p>
                     <p className="text-[11px] text-slate-400 mt-0.5">
-                      Al subir Trade Republic + imaginBank juntos, cruzamos automáticamente los traspasos internos entre tus cuentas.
+                      Al subir varios extractos juntos (Trade Republic, imaginBank o Banco Sabadell), cruzamos automáticamente los traspasos internos entre tus cuentas.
                     </p>
                   </div>
                   <label className="inline-flex items-center justify-center gap-2 px-4 py-2 bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-white rounded-xl cursor-pointer transition shrink-0">
                     <Upload className="w-4 h-4 text-emerald-400" />
-                    {loadedFiles.length > 0 ? '+ Añadir CSV' : 'Elegir archivo(s) CSV'}
+                    {loadedFiles.length > 0 ? '+ Añadir archivo' : 'Elegir extracto(s)'}
                     <input
                       type="file"
                       multiple
-                      accept=".csv,text/csv"
+                      accept=".csv,.xls,.xlsx,text/csv,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
                       onChange={handleFilesSelected}
                       className="hidden"
                     />
@@ -812,15 +883,9 @@ export function BankImportModal({
                         className="inline-flex items-center gap-2 px-3 py-1.5 bg-slate-900 border border-slate-800 rounded-xl text-xs"
                       >
                         <span
-                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
-                            f.source === 'trade_republic'
-                              ? 'bg-sky-500/20 text-sky-300'
-                              : 'bg-indigo-500/20 text-indigo-300'
-                          }`}
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${BANK_META[f.source].badgeClass}`}
                         >
-                          {f.source === 'trade_republic'
-                            ? 'Trade Republic'
-                            : 'imaginBank'}
+                          {BANK_META[f.source].label}
                         </span>
                         <span className="text-slate-200 truncate max-w-[200px]">
                           {f.filename}
@@ -998,29 +1063,43 @@ export function BankImportModal({
                           )
                         ) : (
                           <span className="text-[11px] text-slate-400">
-                            Sube imaginBank e indica efectivo de Trade Republic para comparar
+                            Sube un extracto bancario con saldo (imaginBank o Sabadell) para comparar
                           </span>
                         )}
                       </div>
 
                       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2 text-xs">
                         <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-2.5">
-                          <span className="text-[11px] text-slate-400 block">
-                            imaginBank
-                            {reconciliationMeta.imaginBalanceDate
-                              ? ` (${formatDateES(reconciliationMeta.imaginBalanceDate)})`
-                              : ''}
-                          </span>
-                          <span className="text-sm font-bold text-white">
-                            {reconciliationMeta.imaginClosingBalance !== null
-                              ? formatEUR(reconciliationMeta.imaginClosingBalance)
-                              : 'CSV no subido'}
-                          </span>
+                          {reconciliationMeta.bankClosingAccounts.length > 0 ? (
+                            reconciliationMeta.bankClosingAccounts.map((acc) => (
+                              <div key={acc.key} className="mb-1 last:mb-0">
+                                <span className="text-[11px] text-slate-400 block">
+                                  {acc.label} ({formatDateES(acc.dateISO)})
+                                </span>
+                                <span className="text-sm font-bold text-white">
+                                  {formatEUR(acc.balance)}
+                                </span>
+                              </div>
+                            ))
+                          ) : (
+                            <>
+                              <span className="text-[11px] text-slate-400 block">
+                                Cuenta bancaria
+                              </span>
+                              <span className="text-sm font-bold text-white">
+                                Extracto no subido
+                              </span>
+                            </>
+                          )}
                         </div>
 
                         <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-2.5">
                           <label className="text-[11px] text-slate-400 flex items-center justify-between gap-1">
-                            <span>Trade Republic (efectivo)</span>
+                            <span>
+                              {reconciliationMeta.hasTrFile
+                                ? 'Trade Republic (efectivo)'
+                                : 'Otra cuenta / TR (opc.)'}
+                            </span>
                             {reconciliationMeta.trHasFullHistory &&
                               trCashManual === null && (
                                 <span className="text-[10px] text-sky-400">Auto CSV</span>
@@ -1030,7 +1109,7 @@ export function BankImportModal({
                             <input
                               type="text"
                               inputMode="decimal"
-                              placeholder="Ej: 2498.60"
+                              placeholder={reconciliationMeta.hasTrFile ? 'Ej: 2498.60' : '0.00'}
                               value={trCashDisplay}
                               onChange={(e) => setTrCashManual(e.target.value)}
                               className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-0.5 text-sm font-bold text-white focus:outline-none focus:border-emerald-500"
@@ -1221,13 +1300,9 @@ export function BankImportModal({
                                 />
 
                                 <span
-                                  className={`px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 ${
-                                    r.source === 'trade_republic'
-                                      ? 'bg-sky-500/20 text-sky-300'
-                                      : 'bg-indigo-500/20 text-indigo-300'
-                                  }`}
+                                  className={`px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 ${BANK_META[r.source].badgeClass}`}
                                 >
-                                  {r.source === 'trade_republic' ? 'TR' : 'IMG'}
+                                  {BANK_META[r.source].short}
                                 </span>
 
                                 <span className="text-[11px] text-slate-400 shrink-0">
@@ -1482,9 +1557,10 @@ export function BankImportModal({
                     parte automáticamente si tienes la conexión activada).
                   </li>
                   <li>
-                    Descarga los extractos CSV de <strong>Trade Republic</strong> e{' '}
-                    <strong>imaginBank</strong> y súbelos juntos aquí en{' '}
-                    <strong>Importar extractos</strong>.{' '}
+                    Descarga el extracto de tu banco (<strong>Trade Republic</strong>,{' '}
+                    <strong>imaginBank</strong> o <strong>Banco Sabadell</strong> en{' '}
+                    <code>.csv</code>, <code>.xls</code> o <code>.xlsx</code>) y súbelo
+                    aquí en <strong>Importar extractos</strong>.{' '}
                     <span className="text-slate-400">
                       (Si usas otro banco, puedes registrar movimientos con «+ Nuevo» o en Planificación → Fijos).
                     </span>
