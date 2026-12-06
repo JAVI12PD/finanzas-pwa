@@ -61,6 +61,7 @@ export function exportTransactionsToCSV(
     income: 'Ingreso',
     expense: 'Gasto',
     investment: 'Inversión',
+    refund: 'Reajuste',
   };
 
   const headers = [

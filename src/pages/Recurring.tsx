@@ -14,8 +14,8 @@ import { supabase } from '../lib/supabase';
 import {
   PAYMENT_METHODS,
   type Category,
+  type CategoryType,
   type RecurringRule,
-  type TransactionType,
 } from '../lib/types';
 import { formatEUR, todayISO } from '../lib/format';
 import { CategoryIcon } from '../lib/icons';
@@ -35,7 +35,7 @@ export function Recurring({
 }: RecurringProps) {
   const [showForm, setShowForm] = useState(false);
   const [editingRule, setEditingRule] = useState<RecurringRule | null>(null);
-  const [type, setType] = useState<TransactionType>('expense');
+  const [type, setType] = useState<CategoryType>('expense');
   const [description, setDescription] = useState('');
   const [amount, setAmount] = useState('');
   const [categoryId, setCategoryId] = useState('');

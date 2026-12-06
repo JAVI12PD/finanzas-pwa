@@ -1,4 +1,8 @@
-import type { SplitExpense, SplitGroupMember } from './types';
+import type { SplitExpense, SplitGroupMember, SplitMatchContext } from './types';
+import {
+  classifyMerchantCategory,
+  mapExternalCategoryName,
+} from './categoryClassifier';
 
 export interface MemberBalance {
   memberId: string;
@@ -121,6 +125,40 @@ export function calculateGroupBalances(
   return { balances, debts };
 }
 
+export function calculateSyncedGroupsBalance(
+  splitContext: SplitMatchContext | null | undefined,
+  cutoffDateISO?: string
+): { netBalance: number; groupNames: string[] } {
+  if (!splitContext || !splitContext.syncedGroupIds || splitContext.syncedGroupIds.size === 0) {
+    return { netBalance: 0, groupNames: [] };
+  }
+
+  const groupNames: string[] = [];
+  for (const gid of splitContext.syncedGroupIds) {
+    const gName = splitContext.groupNameById.get(gid);
+    if (gName) groupNames.push(gName);
+  }
+
+  let net = 0;
+  for (const exp of splitContext.expenses) {
+    if (!splitContext.syncedGroupIds.has(exp.group_id)) continue;
+    if (cutoffDateISO && exp.expense_date > cutoffDateISO) continue;
+    if (splitContext.myMemberIds.has(exp.paid_by_member_id)) {
+      net += Number(exp.total_amount);
+    }
+    for (const share of exp.split_expense_shares ?? []) {
+      if (splitContext.myMemberIds.has(share.member_id)) {
+        net -= Number(share.share_amount);
+      }
+    }
+  }
+
+  return {
+    netBalance: Number(net.toFixed(2)),
+    groupNames,
+  };
+}
+
 // ============================================================================
 // PARSER CSV DE SETTLE UP (UTF-16 / UTF-8 + AJUSTE EXACTO DE CÉNTIMOS)
 // ============================================================================
@@ -131,12 +169,121 @@ export interface ParsedSettleUpRow {
   dateISO: string;
   description: string;
   categoryName: string;
+  needsReview: boolean;
   type: 'expense' | 'settlement';
   shares: { name: string; amount: number }[];
   externalRef: string;
 }
 
-function parseCSVLines(text: string): string[][] {
+function normHeader(raw: string): string {
+  return raw
+    .split('\0')
+    .join('')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+function parseFlexibleNumber(raw: string): number {
+  const cleaned = raw.replace(/[^\d.,-]/g, '').trim();
+  if (!cleaned) return NaN;
+  const lastComma = cleaned.lastIndexOf(',');
+  const lastDot = cleaned.lastIndexOf('.');
+  let normalized = cleaned;
+  if (lastComma !== -1 && lastDot !== -1) {
+    normalized =
+      lastComma > lastDot
+        ? cleaned.replace(/\./g, '').replace(',', '.')
+        : cleaned.replace(/,/g, '');
+  } else if (lastComma !== -1) {
+    normalized = cleaned.replace(',', '.');
+  }
+  return parseFloat(normalized);
+}
+
+function parseDateToISO(rawDateTime: string): string {
+  const trimmed = rawDateTime.trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(trimmed)) {
+    return trimmed.slice(0, 10);
+  }
+  const dmy = trimmed.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})/);
+  if (dmy) {
+    return `${dmy[3]}-${dmy[2].padStart(2, '0')}-${dmy[1].padStart(2, '0')}`;
+  }
+  return new Date().toISOString().slice(0, 10);
+}
+
+function decodeCsvBuffer(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  let encoding = 'utf-8';
+
+  if (bytes.length >= 2) {
+    if (bytes[0] === 0xff && bytes[1] === 0xfe) encoding = 'utf-16le';
+    else if (bytes[0] === 0xfe && bytes[1] === 0xff) encoding = 'utf-16be';
+    else {
+      const sampleLen = Math.min(bytes.length, 400);
+      let evenNulls = 0;
+      let oddNulls = 0;
+      for (let i = 0; i < sampleLen; i++) {
+        if (bytes[i] === 0) {
+          if (i % 2 === 0) evenNulls++;
+          else oddNulls++;
+        }
+      }
+      if (oddNulls > 8 && oddNulls > evenNulls * 3) encoding = 'utf-16le';
+      else if (evenNulls > 8 && evenNulls > oddNulls * 3) encoding = 'utf-16be';
+    }
+  }
+
+  return new TextDecoder(encoding)
+    .decode(buffer)
+    .replace(/^\uFEFF/, '')
+    .split('\0')
+    .join('');
+}
+
+function detectDelimiter(text: string): { delimiter: string; bodyText: string } {
+  const lines = text.split(/\r?\n/);
+  let startIdx = 0;
+  while (startIdx < lines.length && lines[startIdx].trim() === '') startIdx++;
+
+  const firstLine = (lines[startIdx] ?? '').trim();
+  const sepMatch = firstLine.match(/^sep=(.)$/i);
+  if (sepMatch) {
+    return {
+      delimiter: sepMatch[1],
+      bodyText: lines.slice(startIdx + 1).join('\n'),
+    };
+  }
+
+  const sampleText = lines.slice(startIdx, startIdx + 5).join('\n');
+  let inQuotes = false;
+  const counts: Record<string, number> = { ',': 0, ';': 0, '\t': 0 };
+  for (let i = 0; i < sampleText.length; i++) {
+    const ch = sampleText[i];
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+    } else if (!inQuotes && ch in counts) {
+      counts[ch]++;
+    }
+  }
+
+  let best = ',';
+  let bestCount = counts[','];
+  if (counts[';'] > bestCount) {
+    best = ';';
+    bestCount = counts[';'];
+  }
+  if (counts['\t'] > bestCount) {
+    best = '\t';
+  }
+
+  return { delimiter: best, bodyText: text };
+}
+
+function parseCSVLines(text: string, delimiter: string): string[][] {
   const rows: string[][] = [];
   let currentRow: string[] = [];
   let field = '';
@@ -158,7 +305,7 @@ function parseCSVLines(text: string): string[][] {
     } else {
       if (ch === '"') {
         inQuotes = true;
-      } else if (ch === ',') {
+      } else if (ch === delimiter) {
         currentRow.push(field);
         field = '';
       } else if (ch === '\r' && next === '\n') {
@@ -186,42 +333,117 @@ function parseCSVLines(text: string): string[][] {
   return rows.filter((r) => r.some((cell) => cell.trim() !== ''));
 }
 
+function findHeaderCol(headers: string[], aliases: string[]): number {
+  for (const alias of aliases) {
+    const found = headers.indexOf(alias);
+    if (found !== -1) return found;
+  }
+  return -1;
+}
+
 export async function parseSettleUpFile(file: File): Promise<{
   rows: ParsedSettleUpRow[];
   detectedNames: string[];
 }> {
   const buffer = await file.arrayBuffer();
-  const bytes = new Uint8Array(buffer);
-
-  let encoding = 'utf-8';
-  if (bytes.length >= 2) {
-    if (bytes[0] === 0xff && bytes[1] === 0xfe) encoding = 'utf-16le';
-    else if (bytes[0] === 0xfe && bytes[1] === 0xff) encoding = 'utf-16be';
-  }
-
-  const decoded = new TextDecoder(encoding).decode(buffer).replace(/^\uFEFF/, '');
-  const matrix = parseCSVLines(decoded);
+  const decoded = decodeCsvBuffer(buffer);
+  const { delimiter, bodyText } = detectDelimiter(decoded);
+  const matrix = parseCSVLines(bodyText, delimiter);
 
   if (matrix.length < 2) {
     throw new Error('El archivo CSV está vacío o no tiene filas de datos.');
   }
 
-  const headers = matrix[0].map((h) => h.trim().toLowerCase());
-  const idx = {
-    whoPaid: headers.indexOf('who paid'),
-    amount: headers.indexOf('amount'),
-    converted: headers.indexOf('converted amount'),
-    forWhom: headers.indexOf('for whom'),
-    splitAmounts: headers.indexOf('split amounts'),
-    purpose: headers.indexOf('purpose'),
-    category: headers.indexOf('category'),
-    dateTime: headers.indexOf('date & time'),
-    type: headers.indexOf('type'),
+  let headerRowIdx = -1;
+  let idx = {
+    whoPaid: -1,
+    amount: -1,
+    converted: -1,
+    forWhom: -1,
+    splitAmounts: -1,
+    purpose: -1,
+    category: -1,
+    dateTime: -1,
+    type: -1,
   };
 
-  if (idx.whoPaid === -1 || idx.forWhom === -1 || idx.splitAmounts === -1) {
+  const scanLimit = Math.min(matrix.length, 6);
+  for (let r = 0; r < scanLimit; r++) {
+    const candidateHeaders = matrix[r].map(normHeader);
+    const candidateIdx = {
+      whoPaid: findHeaderCol(candidateHeaders, [
+        'who paid',
+        'quien pago',
+        'quien ha pagado',
+        'pagado por',
+        'paid by',
+        'payer',
+      ]),
+      amount: findHeaderCol(candidateHeaders, [
+        'amount',
+        'importe',
+        'cantidad',
+        'total',
+        'cost',
+        'coste',
+      ]),
+      converted: findHeaderCol(candidateHeaders, [
+        'converted amount',
+        'importe convertido',
+        'cantidad convertida',
+      ]),
+      forWhom: findHeaderCol(candidateHeaders, [
+        'for whom',
+        'para quien',
+        'dividido entre',
+        'split between',
+        'participantes',
+      ]),
+      splitAmounts: findHeaderCol(candidateHeaders, [
+        'split amounts',
+        'cantidades divididas',
+        'importes divididos',
+        'importes repartidos',
+        'cantidades',
+        'reparto',
+      ]),
+      purpose: findHeaderCol(candidateHeaders, [
+        'purpose',
+        'proposito',
+        'concepto',
+        'descripcion',
+        'description',
+      ]),
+      category: findHeaderCol(candidateHeaders, ['category', 'categoria']),
+      dateTime: findHeaderCol(candidateHeaders, [
+        'date & time',
+        'date and time',
+        'fecha y hora',
+        'fecha',
+        'date',
+      ]),
+      type: findHeaderCol(candidateHeaders, ['type', 'tipo']),
+    };
+
+    if (
+      candidateIdx.whoPaid !== -1 &&
+      candidateIdx.forWhom !== -1 &&
+      candidateIdx.splitAmounts !== -1
+    ) {
+      headerRowIdx = r;
+      idx = candidateIdx;
+      break;
+    }
+  }
+
+  if (headerRowIdx === -1) {
+    const rawPreview = matrix[0]
+      .slice(0, 6)
+      .map((c) => c.trim())
+      .filter(Boolean)
+      .join(' | ');
     throw new Error(
-      'Formato no reconocido. Asegúrate de exportar el CSV estándar desde Settle Up.'
+      `Formato no reconocido. Asegúrate de exportar el CSV estándar desde Settle Up. Cabeceras detectadas: ${rawPreview || '(vacío)'}`
     );
   }
 
@@ -229,18 +451,18 @@ export async function parseSettleUpFile(file: File): Promise<{
   const parsed: ParsedSettleUpRow[] = [];
   let oddAdjustCount = 0;
 
-  for (let r = 1; r < matrix.length; r++) {
+  for (let r = headerRowIdx + 1; r < matrix.length; r++) {
     const cols = matrix[r];
     const rawWhoPaid = (cols[idx.whoPaid] ?? '').trim();
     const whoPaid = rawWhoPaid.split(';')[0]?.trim() ?? '';
     if (!whoPaid) continue;
 
-    const rawAmt = (
+    const rawAmtStr =
       (idx.converted !== -1 && cols[idx.converted]?.trim()) ||
-      cols[idx.amount] ||
-      '0'
-    ).replace(',', '.');
-    const totalAmount = Number(parseFloat(rawAmt).toFixed(2));
+      (idx.amount !== -1 ? cols[idx.amount] : '') ||
+      '0';
+    const parsedAmt = parseFlexibleNumber(rawAmtStr);
+    const totalAmount = Number(parsedAmt.toFixed(2));
     if (isNaN(totalAmount) || totalAmount <= 0) continue;
 
     const forWhomList = (cols[idx.forWhom] ?? '')
@@ -249,7 +471,7 @@ export async function parseSettleUpFile(file: File): Promise<{
       .filter(Boolean);
     const splitCentsList = (cols[idx.splitAmounts] ?? '')
       .split(';')
-      .map((s) => Math.round(parseFloat(s.replace(',', '.')) * 100));
+      .map((s) => Math.round(parseFlexibleNumber(s) * 100));
 
     const validEntries: { name: string; cents: number }[] = [];
     for (let k = 0; k < forWhomList.length; k++) {
@@ -285,18 +507,44 @@ export async function parseSettleUpFile(file: File): Promise<{
       amount: Number((e.cents / 100).toFixed(2)),
     }));
 
-    const rawDateTime = (cols[idx.dateTime] ?? '').trim();
-    const dateISO = /^\d{4}-\d{2}-\d{2}/.test(rawDateTime)
-      ? rawDateTime.slice(0, 10)
-      : new Date().toISOString().slice(0, 10);
+    const rawDateTime =
+      idx.dateTime !== -1 ? (cols[idx.dateTime] ?? '').trim() : '';
+    const dateISO = parseDateToISO(rawDateTime);
 
-    const rawType = (cols[idx.type] ?? 'expense').trim().toLowerCase();
+    const rawType =
+      idx.type !== -1 ? normHeader(cols[idx.type] ?? 'expense') : 'expense';
     const type: 'expense' | 'settlement' =
-      rawType === 'transfer' ? 'settlement' : 'expense';
+      rawType === 'transfer' ||
+      rawType === 'transferencia' ||
+      rawType === 'settlement' ||
+      rawType === 'liquidacion' ||
+      rawType === 'pago'
+        ? 'settlement'
+        : 'expense';
 
-    const description = (cols[idx.purpose] ?? '').trim();
-    const rawCat = (cols[idx.category] ?? '').trim();
-    const categoryName = rawCat || 'Otros gastos';
+    const description =
+      idx.purpose !== -1 ? (cols[idx.purpose] ?? '').trim() : '';
+    const rawCat =
+      idx.category !== -1 ? (cols[idx.category] ?? '').trim() : '';
+
+    let categoryName = 'Otros gastos';
+    let needsReview = false;
+
+    if (type === 'settlement') {
+      categoryName = 'Transferencia';
+      needsReview = false;
+    } else {
+      const mappedRawCat = mapExternalCategoryName(rawCat);
+      if (mappedRawCat) {
+        categoryName = mappedRawCat;
+      } else {
+        const inferred = classifyMerchantCategory(description);
+        categoryName = inferred;
+        if (inferred === 'Otros gastos') {
+          needsReview = true;
+        }
+      }
+    }
 
     const externalRef = `su|${rawDateTime}|${whoPaid}|${totalAmount.toFixed(2)}|${description}|${forWhomList.join(';')}`;
 
@@ -306,6 +554,7 @@ export async function parseSettleUpFile(file: File): Promise<{
       dateISO,
       description,
       categoryName,
+      needsReview,
       type,
       shares,
       externalRef,

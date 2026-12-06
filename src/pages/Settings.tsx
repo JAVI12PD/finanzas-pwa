@@ -17,9 +17,9 @@ import {
 import { supabase } from '../lib/supabase';
 import type {
   Category,
+  CategoryType,
   Profile,
   Transaction,
-  TransactionType,
   Workspace,
 } from '../lib/types';
 import { CategoryIcon } from '../lib/icons';
@@ -66,7 +66,7 @@ export function Settings({
   onSelectWorkspace,
 }: SettingsProps) {
   // Categorías
-  const [catTab, setCatTab] = useState<TransactionType>('expense');
+  const [catTab, setCatTab] = useState<CategoryType>('expense');
   const [editingCat, setEditingCat] = useState<Category | null>(null);
   const [catName, setCatName] = useState('');
   const [catIcon, setCatIcon] = useState('Tag');

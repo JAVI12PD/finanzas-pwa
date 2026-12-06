@@ -4,6 +4,7 @@ import { supabase } from '../lib/supabase';
 import {
   PAYMENT_METHODS,
   type Category,
+  type CategoryType,
   type Transaction,
   type TransactionType,
 } from '../lib/types';
@@ -39,9 +40,10 @@ export function TransactionModal({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const targetCategoryType: CategoryType = type === 'refund' ? 'expense' : type;
   const filteredCategories = categories.filter(
     (c) =>
-      c.type === type &&
+      c.type === targetCategoryType &&
       (!c.is_archived || c.id === editingTransaction?.category_id)
   );
 
@@ -93,7 +95,7 @@ export function TransactionModal({
     setError(null);
 
     // Si es nuevo y el usuario eligió repetirlo todos los meses, creamos la regla fija y la aplicamos a ese mes
-    if (!editingTransaction && isFixed && autoRepeatMonthly) {
+    if (!editingTransaction && isFixed && autoRepeatMonthly && type !== 'refund') {
       const catName =
         categories.find((c) => c.id === categoryId)?.name ?? 'Movimiento fijo';
       const monthStart = `${date.slice(0, 7)}-01`;
@@ -179,12 +181,13 @@ export function TransactionModal({
 
         <form onSubmit={handleSubmit} className="p-5 space-y-5">
           {/* Selector de tipo */}
-          <div className="grid grid-cols-3 gap-2 p-1 bg-slate-950 rounded-xl border border-slate-800">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 p-1 bg-slate-950 rounded-xl border border-slate-800">
             {(
               [
                 { id: 'expense', label: 'Gasto', active: 'bg-rose-500 text-white' },
                 { id: 'income', label: 'Ingreso', active: 'bg-emerald-500 text-slate-950' },
                 { id: 'investment', label: 'Inversión', active: 'bg-sky-500 text-slate-950' },
+                { id: 'refund', label: 'Reajuste', active: 'bg-teal-500 text-slate-950' },
               ] as const
             ).map((opt) => (
               <button
@@ -324,7 +327,7 @@ export function TransactionModal({
               />
             </label>
 
-            {!editingTransaction && isFixed && (
+            {!editingTransaction && isFixed && type !== 'refund' && (
               <label className="flex items-center justify-between gap-3 pt-3 border-t border-slate-800 cursor-pointer">
                 <div className="flex items-start gap-2">
                   <Repeat className="w-4 h-4 text-indigo-400 mt-0.5 shrink-0" />

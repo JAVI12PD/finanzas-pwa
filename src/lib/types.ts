@@ -1,4 +1,5 @@
-export type TransactionType = 'income' | 'expense' | 'investment';
+export type CategoryType = 'income' | 'expense' | 'investment';
+export type TransactionType = CategoryType | 'refund';
 
 export interface Profile {
   id: string;
@@ -20,7 +21,7 @@ export interface Category {
   id: string;
   workspace_id: string;
   name: string;
-  type: TransactionType;
+  type: CategoryType;
   icon: string;
   color: string;
   monthly_budget: number | null;
@@ -42,6 +43,9 @@ export interface Transaction {
   recurring_month: string | null;
   split_expense_id?: string | null;
   split_member_id?: string | null;
+  external_ref?: string | null;
+  import_batch_id?: string | null;
+  import_filename?: string | null;
   created_at: string;
   profiles?: { full_name: string; avatar_color: string } | null;
 }
@@ -51,7 +55,7 @@ export interface RecurringRule {
   workspace_id: string;
   user_id: string;
   category_id: string | null;
-  type: TransactionType;
+  type: CategoryType;
   amount: number;
   description: string;
   payment_method: string;
@@ -120,6 +124,30 @@ export interface SplitExpense {
   import_filename?: string | null;
   created_at: string;
   split_expense_shares: SplitExpenseShare[];
+}
+
+export interface SplitMatchContext {
+  myMemberIds: Set<string>;
+  groupNameById: Map<string, string>;
+  syncedGroupIds?: Set<string>;
+  expenses: SplitExpense[];
+}
+
+export type ImportRuleSourceFilter = 'imaginbank' | 'trade_republic';
+
+export interface ImportRule {
+  id: string;
+  workspace_id: string;
+  user_id: string;
+  pattern: string;
+  match_amount: number | null;
+  source_filter: ImportRuleSourceFilter | null;
+  tx_type: TransactionType;
+  category_id: string | null;
+  custom_description: string | null;
+  is_fixed: boolean;
+  is_active: boolean;
+  created_at: string;
 }
 
 export const PAYMENT_METHODS = [

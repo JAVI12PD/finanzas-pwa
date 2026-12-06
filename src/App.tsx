@@ -1,9 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Session } from '@supabase/supabase-js';
 import {
   LayoutDashboard,
   List,
-  Repeat,
   PiggyBank,
   Settings as SettingsIcon,
   Plus,
@@ -12,23 +11,29 @@ import {
   Loader2,
   Wallet,
   ChevronDown,
+  Upload,
+  FileSpreadsheet,
+  Download,
 } from 'lucide-react';
-import { supabase } from './lib/supabase';
+import { fetchAllPaginated, fetchUserSplitContext, supabase } from './lib/supabase';
 import type {
   Category,
+  ImportRule,
   Profile as ProfileType,
   RecurringRule,
   SavingsGoal,
+  SplitMatchContext,
   Transaction,
   Workspace,
 } from './lib/types';
+import { isTransactionNeedsReview } from './lib/importRules';
 import { Auth, PasswordRecoveryScreen } from './components/Auth';
 import { TransactionModal } from './components/TransactionModal';
-import { Dashboard } from './pages/Dashboard';
+import { BankImportModal } from './components/BankImportModal';
+import { Dashboard, type TransactionNavigationFilters } from './pages/Dashboard';
 import { Transactions } from './pages/Transactions';
 import { Groups } from './pages/Groups';
-import { Recurring } from './pages/Recurring';
-import { Goals } from './pages/Goals';
+import { Planning } from './pages/Planning';
 import { Settings } from './pages/Settings';
 import { Profile } from './pages/Profile';
 
@@ -36,8 +41,7 @@ type Tab =
   | 'groups'
   | 'dashboard'
   | 'transactions'
-  | 'recurring'
-  | 'goals'
+  | 'planning'
   | 'settings'
   | 'profile';
 
@@ -54,6 +58,8 @@ export default function App() {
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [recurringRules, setRecurringRules] = useState<RecurringRule[]>([]);
   const [goals, setGoals] = useState<SavingsGoal[]>([]);
+  const [importRules, setImportRules] = useState<ImportRule[]>([]);
+  const [splitContext, setSplitContext] = useState<SplitMatchContext | null>(null);
   const [loadingData, setLoadingData] = useState(false);
 
   const now = new Date();
@@ -62,8 +68,29 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<Tab>('groups');
 
   const [modalOpen, setModalOpen] = useState(false);
+  const [bankImportOpen, setBankImportOpen] = useState(false);
+  const [quickMenuOpen, setQuickMenuOpen] = useState(false);
   const [editingTx, setEditingTx] = useState<Transaction | null>(null);
   const [groupNewTrigger, setGroupNewTrigger] = useState(0);
+  const [groupImportTrigger, setGroupImportTrigger] = useState(0);
+  const [groupExportTrigger, setGroupExportTrigger] = useState(0);
+  const [pendingTxFilters, setPendingTxFilters] =
+    useState<TransactionNavigationFilters | null>(null);
+  const quickMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!quickMenuOpen) return;
+    function onDocClick(e: MouseEvent) {
+      if (
+        quickMenuRef.current &&
+        !quickMenuRef.current.contains(e.target as Node)
+      ) {
+        setQuickMenuOpen(false);
+      }
+    }
+    document.addEventListener('mousedown', onDocClick);
+    return () => document.removeEventListener('mousedown', onDocClick);
+  }, [quickMenuOpen]);
 
   // Arranque seguro: nunca se queda colgado en el spinner si falla la red al abrir la PWA
   useEffect(() => {
@@ -123,6 +150,8 @@ export default function App() {
     }
   }, []);
 
+  const currentUserId = session?.user.id ?? '';
+
   const loadWorkspaceData = useCallback(
     async (wsId: string, autoSyncRecurring = false) => {
       if (!wsId) return;
@@ -143,18 +172,24 @@ export default function App() {
           { data: txs },
           { data: rules },
           { data: gList },
+          { data: iRules },
+          splitCtx,
         ] = await Promise.all([
           supabase
             .from('categories')
             .select('*')
             .eq('workspace_id', wsId)
             .order('name', { ascending: true }),
-          supabase
-            .from('transactions')
-            .select('*, profiles(full_name, avatar_color)')
-            .eq('workspace_id', wsId)
-            .order('transaction_date', { ascending: false })
-            .order('created_at', { ascending: false }),
+          fetchAllPaginated((from, to) =>
+            supabase
+              .from('transactions')
+              .select('*, profiles(full_name, avatar_color)')
+              .eq('workspace_id', wsId)
+              .order('transaction_date', { ascending: false })
+              .order('created_at', { ascending: false })
+              .order('id', { ascending: false })
+              .range(from, to)
+          ),
           supabase
             .from('recurring_rules')
             .select('*')
@@ -165,17 +200,27 @@ export default function App() {
             .select('*')
             .eq('workspace_id', wsId)
             .order('created_at', { ascending: true }),
+          supabase
+            .from('import_rules')
+            .select('*')
+            .eq('workspace_id', wsId)
+            .order('created_at', { ascending: false }),
+          currentUserId
+            ? fetchUserSplitContext(currentUserId, wsId)
+            : Promise.resolve(null),
         ]);
 
         setCategories((cats as Category[]) ?? []);
         setTransactions((txs as unknown as Transaction[]) ?? []);
         setRecurringRules((rules as RecurringRule[]) ?? []);
         setGoals((gList as SavingsGoal[]) ?? []);
+        setImportRules((iRules as ImportRule[]) ?? []);
+        setSplitContext(splitCtx);
       } finally {
         setLoadingData(false);
       }
     },
-    []
+    [currentUserId]
   );
 
   useEffect(() => {
@@ -199,19 +244,38 @@ export default function App() {
     if (!activeWorkspace) return 0;
     let total = Number(activeWorkspace.initial_balance || 0);
     for (const t of transactions) {
-      if (t.type === 'income') total += Number(t.amount);
+      if (t.type === 'income' || t.type === 'refund') total += Number(t.amount);
       else if (t.type === 'expense') total -= Number(t.amount);
     }
     return total;
   }, [activeWorkspace, transactions]);
 
+  const pendingReviewInSelectedMonth = useMemo(() => {
+    const catMap = new Map(categories.map((c) => [c.id, c.name]));
+    const monthKey = `${selectedYear}-${String(selectedMonth + 1).padStart(2, '0')}`;
+    let count = 0;
+    for (const t of transactions) {
+      if (!t.transaction_date.startsWith(monthKey)) continue;
+      if (isTransactionNeedsReview(t, t.category_id ? catMap.get(t.category_id) : undefined)) {
+        count++;
+      }
+    }
+    return count;
+  }, [transactions, categories, selectedYear, selectedMonth]);
+
   function handleQuickAdd() {
+    setQuickMenuOpen(false);
     if (activeTab === 'groups') {
       setGroupNewTrigger((n) => n + 1);
     } else {
       setEditingTx(null);
       setModalOpen(true);
     }
+  }
+
+  function handleNavigateToTransactions(filters: TransactionNavigationFilters) {
+    setPendingTxFilters(filters);
+    setActiveTab('transactions');
   }
 
   function goHome() {
@@ -244,12 +308,18 @@ export default function App() {
     label: string;
     mobileLabel: string;
     icon: typeof LayoutDashboard;
+    badge?: number;
   }[] = [
     { id: 'groups', label: 'Grupos', mobileLabel: 'Grupos', icon: Users },
     { id: 'dashboard', label: 'Resumen', mobileLabel: 'Resumen', icon: LayoutDashboard },
-    { id: 'transactions', label: 'Movimientos', mobileLabel: 'Movs.', icon: List },
-    { id: 'recurring', label: 'Fijos', mobileLabel: 'Fijos', icon: Repeat },
-    { id: 'goals', label: 'Huchas', mobileLabel: 'Huchas', icon: PiggyBank },
+    {
+      id: 'transactions',
+      label: 'Movimientos',
+      mobileLabel: 'Movs.',
+      icon: List,
+      badge: pendingReviewInSelectedMonth > 0 ? pendingReviewInSelectedMonth : undefined,
+    },
+    { id: 'planning', label: 'Planificación', mobileLabel: 'Plan', icon: PiggyBank },
     { id: 'settings', label: 'Ajustes', mobileLabel: 'Ajustes', icon: SettingsIcon },
   ];
 
@@ -334,23 +404,107 @@ export default function App() {
                   >
                     <Icon className="w-4 h-4" />
                     {item.label}
+                    {item.badge !== undefined && (
+                      <span
+                        title={`${item.badge} movimiento(s) por revisar este mes`}
+                        className="px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/30"
+                      >
+                        {item.badge}
+                      </span>
+                    )}
                   </button>
                 </div>
               );
             })}
           </nav>
 
-          {/* Derecha: botón principal contextual + Perfil */}
+          {/* Derecha: botón principal contextual + menú rápido + Perfil */}
           <div className="flex items-center gap-2 shrink-0">
             {activeTab !== 'profile' && (
-              <button
-                type="button"
-                onClick={handleQuickAdd}
-                className="hidden sm:flex items-center gap-1.5 px-3.5 py-2 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs rounded-xl transition cursor-pointer focus:outline-none"
-              >
-                <Plus className="w-4 h-4" />
-                {activeTab === 'groups' ? 'Gasto grupo' : 'Nuevo'}
-              </button>
+              <div ref={quickMenuRef} className="relative flex items-center">
+                <button
+                  type="button"
+                  onClick={handleQuickAdd}
+                  className="hidden sm:flex items-center gap-1.5 pl-3.5 pr-2.5 py-2 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs rounded-l-xl transition cursor-pointer focus:outline-none"
+                >
+                  <Plus className="w-4 h-4" />
+                  {activeTab === 'groups' ? 'Gasto grupo' : 'Nuevo'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setQuickMenuOpen((v) => !v)}
+                  title="Accesos rápidos (importar CSV, Settle Up, nuevo movimiento)"
+                  aria-label="Abrir accesos rápidos"
+                  className="flex items-center justify-center p-2 sm:px-2 sm:py-2 bg-emerald-500 sm:bg-emerald-600 hover:bg-emerald-400 text-slate-950 rounded-xl sm:rounded-l-none sm:rounded-r-xl sm:border-l sm:border-emerald-700/40 transition cursor-pointer focus:outline-none"
+                >
+                  <ChevronDown className="w-4 h-4" />
+                </button>
+
+                {quickMenuOpen && (
+                  <div className="absolute right-0 top-full mt-2 w-60 bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl p-1.5 z-50 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setQuickMenuOpen(false);
+                        setActiveTab('groups');
+                        setGroupNewTrigger((n) => n + 1);
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl hover:bg-slate-800 text-slate-200 cursor-pointer text-left"
+                    >
+                      <Users className="w-4 h-4 text-emerald-400 shrink-0" />
+                      <span>Nuevo gasto compartido</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setQuickMenuOpen(false);
+                        setEditingTx(null);
+                        setModalOpen(true);
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl hover:bg-slate-800 text-slate-200 cursor-pointer text-left"
+                    >
+                      <Plus className="w-4 h-4 text-sky-400 shrink-0" />
+                      <span>Nuevo movimiento personal</span>
+                    </button>
+                    <div className="my-1 border-t border-slate-800" />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setQuickMenuOpen(false);
+                        setBankImportOpen(true);
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl hover:bg-slate-800 text-emerald-300 font-medium cursor-pointer text-left"
+                    >
+                      <FileSpreadsheet className="w-4 h-4 shrink-0" />
+                      <span>Subir extractos bancarios (CSV)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setQuickMenuOpen(false);
+                        setActiveTab('groups');
+                        setGroupImportTrigger((n) => n + 1);
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl hover:bg-slate-800 text-slate-200 cursor-pointer text-left"
+                    >
+                      <Upload className="w-4 h-4 text-sky-400 shrink-0" />
+                      <span>Importar CSV Settle Up</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setQuickMenuOpen(false);
+                        setActiveTab('groups');
+                        setGroupExportTrigger((n) => n + 1);
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl hover:bg-slate-800 text-slate-200 cursor-pointer text-left"
+                    >
+                      <Download className="w-4 h-4 text-emerald-400 shrink-0" />
+                      <span>Exportar CSV Settle Up</span>
+                    </button>
+                  </div>
+                )}
+              </div>
             )}
 
             <button
@@ -392,6 +546,8 @@ export default function App() {
                 activeWorkspaceCategories={categories}
                 onFinancesChanged={() => loadWorkspaceData(activeWorkspace.id)}
                 openNewTrigger={groupNewTrigger}
+                openImportTrigger={groupImportTrigger}
+                openExportTrigger={groupExportTrigger}
               />
             )}
 
@@ -400,6 +556,7 @@ export default function App() {
                 workspace={activeWorkspace}
                 transactions={transactions}
                 categories={categories}
+                splitContext={splitContext}
                 selectedYear={selectedYear}
                 selectedMonth={selectedMonth}
                 onChangeMonth={(y, m) => {
@@ -407,6 +564,9 @@ export default function App() {
                   setSelectedMonth(m);
                 }}
                 onGoToSettings={() => setActiveTab('settings')}
+                onOpenBankImport={() => setBankImportOpen(true)}
+                onNavigateToTransactions={handleNavigateToTransactions}
+                onCategoriesUpdated={() => loadWorkspaceData(activeWorkspace.id)}
               />
             )}
 
@@ -415,8 +575,13 @@ export default function App() {
                 workspace={activeWorkspace}
                 transactions={transactions}
                 categories={categories}
+                recurringRules={recurringRules}
+                importRules={importRules}
                 selectedYear={selectedYear}
                 selectedMonth={selectedMonth}
+                initialFilters={pendingTxFilters}
+                onConsumeInitialFilters={() => setPendingTxFilters(null)}
+                onOpenBankImport={() => setBankImportOpen(true)}
                 onChangeMonth={(y, m) => {
                   setSelectedYear(y);
                   setSelectedMonth(m);
@@ -429,19 +594,14 @@ export default function App() {
               />
             )}
 
-            {activeTab === 'recurring' && (
-              <Recurring
+            {activeTab === 'planning' && (
+              <Planning
                 workspaceId={activeWorkspace.id}
-                rules={recurringRules}
-                categories={categories}
-                onUpdated={() => loadWorkspaceData(activeWorkspace.id)}
-              />
-            )}
-
-            {activeTab === 'goals' && (
-              <Goals
-                workspaceId={activeWorkspace.id}
+                workspaceName={activeWorkspace.name}
+                recurringRules={recurringRules}
                 goals={goals}
+                categories={categories}
+                importRules={importRules}
                 totalAccumulatedSavings={totalAccumulatedSavings}
                 onUpdated={() => loadWorkspaceData(activeWorkspace.id)}
               />
@@ -494,9 +654,9 @@ export default function App() {
         </button>
       )}
 
-      {/* Barra inferior para móvil */}
+      {/* Barra inferior para móvil (5 pestañas amplias) */}
       <nav className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-slate-950/95 backdrop-blur-md border-t border-slate-800 px-1.5 py-1.5">
-        <div className="grid grid-cols-6 gap-0.5">
+        <div className="grid grid-cols-5 gap-1">
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
@@ -505,11 +665,14 @@ export default function App() {
                 key={item.id}
                 type="button"
                 onClick={() => setActiveTab(item.id)}
-                className={`flex flex-col items-center justify-center py-1.5 rounded-xl text-[10px] font-medium transition cursor-pointer focus:outline-none ${
+                className={`relative flex flex-col items-center justify-center py-1.5 rounded-xl text-[10px] font-medium transition cursor-pointer focus:outline-none ${
                   active ? 'text-emerald-400' : 'text-slate-400'
                 }`}
               >
                 <Icon className="w-5 h-5 mb-0.5" />
+                {item.badge !== undefined && (
+                  <span className="absolute top-1 right-3.5 w-2 h-2 rounded-full bg-amber-400" />
+                )}
                 {item.mobileLabel}
               </button>
             );
@@ -519,17 +682,35 @@ export default function App() {
 
       {/* Modal de creación / edición rápida de finanzas */}
       {activeWorkspace && (
-        <TransactionModal
-          open={modalOpen}
-          onClose={() => {
-            setModalOpen(false);
-            setEditingTx(null);
-          }}
-          workspaceId={activeWorkspace.id}
-          categories={categories}
-          editingTransaction={editingTx}
-          onSaved={() => loadWorkspaceData(activeWorkspace.id)}
-        />
+        <>
+          <TransactionModal
+            open={modalOpen}
+            onClose={() => {
+              setModalOpen(false);
+              setEditingTx(null);
+            }}
+            workspaceId={activeWorkspace.id}
+            categories={categories}
+            editingTransaction={editingTx}
+            onSaved={() => loadWorkspaceData(activeWorkspace.id)}
+          />
+
+          <BankImportModal
+            open={bankImportOpen}
+            onClose={() => setBankImportOpen(false)}
+            workspaceId={activeWorkspace.id}
+            workspaceName={activeWorkspace.name}
+            workspaceInitialBalance={Number(activeWorkspace.initial_balance || 0)}
+            userId={session.user.id}
+            profileFullName={profile?.full_name ?? ''}
+            categories={categories}
+            existingTransactions={transactions}
+            recurringRules={recurringRules}
+            importRules={importRules}
+            onRuleSaved={() => loadWorkspaceData(activeWorkspace.id)}
+            onImported={() => loadWorkspaceData(activeWorkspace.id)}
+          />
+        </>
       )}
     </div>
   );

@@ -38,7 +38,7 @@ import {
   Pie,
   Cell,
 } from 'recharts';
-import { supabase } from '../lib/supabase';
+import { fetchAllPaginated, supabase } from '../lib/supabase';
 import {
   DEFAULT_EXPENSE_CATEGORY_NAMES,
   type Category,
@@ -64,6 +64,8 @@ interface GroupsProps {
   activeWorkspaceCategories: Category[];
   onFinancesChanged: () => void;
   openNewTrigger?: number;
+  openImportTrigger?: number;
+  openExportTrigger?: number;
 }
 
 const AVATAR_PALETTE = [
@@ -93,6 +95,8 @@ export function Groups({
   activeWorkspaceCategories,
   onFinancesChanged,
   openNewTrigger = 0,
+  openImportTrigger = 0,
+  openExportTrigger = 0,
 }: GroupsProps) {
   const [groups, setGroups] = useState<SplitGroup[]>([]);
   const [activeGroupId, setActiveGroupId] = useState<string>('');
@@ -142,6 +146,8 @@ export function Groups({
   // Transacciones, recategorización rápida y gráficos
   const [showAllTx, setShowAllTx] = useState(false);
   const [search, setSearch] = useState('');
+  const [onlyMineFilter, setOnlyMineFilter] = useState(false);
+  const [onlyUncategorizedFilter, setOnlyUncategorizedFilter] = useState(false);
   const [chartMonths, setChartMonths] = useState<6 | 12>(6);
   const [updatingCatExpId, setUpdatingCatExpId] = useState<string | null>(null);
 
@@ -157,6 +163,8 @@ export function Groups({
   const [exportOpen, setExportOpen] = useState(false);
 
   const lastHandledTriggerRef = useRef(openNewTrigger);
+  const lastHandledImportRef = useRef(openImportTrigger);
+  const lastHandledExportRef = useRef(openExportTrigger);
 
   useEffect(() => {
     if (!newGroupWorkspaceId && workspaces.length > 0) {
@@ -192,12 +200,16 @@ export function Groups({
           .select('*')
           .eq('group_id', groupId)
           .order('created_at', { ascending: true }),
-        supabase
-          .from('split_expenses')
-          .select('*, split_expense_shares(*)')
-          .eq('group_id', groupId)
-          .order('expense_date', { ascending: false })
-          .order('created_at', { ascending: false }),
+        fetchAllPaginated((from, to) =>
+          supabase
+            .from('split_expenses')
+            .select('*, split_expense_shares(*)')
+            .eq('group_id', groupId)
+            .order('expense_date', { ascending: false })
+            .order('created_at', { ascending: false })
+            .order('id', { ascending: false })
+            .range(from, to)
+        ),
       ]);
 
       const mems = (memData as SplitGroupMember[]) ?? [];
@@ -251,6 +263,24 @@ export function Groups({
       }
     }
   }, [openNewTrigger, activeGroupId]);
+
+  useEffect(() => {
+    if (openImportTrigger !== lastHandledImportRef.current) {
+      lastHandledImportRef.current = openImportTrigger;
+      if (activeGroupId) {
+        setImportOpen(true);
+      }
+    }
+  }, [openImportTrigger, activeGroupId]);
+
+  useEffect(() => {
+    if (openExportTrigger !== lastHandledExportRef.current) {
+      lastHandledExportRef.current = openExportTrigger;
+      if (activeGroupId) {
+        setExportOpen(true);
+      }
+    }
+  }, [openExportTrigger, activeGroupId]);
 
   const activeGroup = useMemo(
     () => groups.find((g) => g.id === activeGroupId) ?? null,
@@ -428,15 +458,39 @@ export function Groups({
       .sort((a, b) => b.amount - a.amount);
   }, [scopedExpenses]);
 
+  const otrosCountInScope = useMemo(
+    () =>
+      scopedExpenses.filter(
+        (e) => e.type === 'expense' && e.category_name === 'Otros gastos'
+      ).length,
+    [scopedExpenses]
+  );
+
   const filteredExpenses = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return scopedExpenses;
     return scopedExpenses.filter((e) => {
+      if (onlyMineFilter && myMember && e.paid_by_member_id !== myMember.id) {
+        return false;
+      }
+      if (
+        onlyUncategorizedFilter &&
+        !(e.type === 'expense' && e.category_name === 'Otros gastos')
+      ) {
+        return false;
+      }
+      if (!q) return true;
       const payerName = memberMap.get(e.paid_by_member_id)?.display_name ?? '';
       const text = `${e.description} ${e.category_name} ${payerName}`.toLowerCase();
       return text.includes(q);
     });
-  }, [scopedExpenses, search, memberMap]);
+  }, [
+    scopedExpenses,
+    search,
+    memberMap,
+    onlyMineFilter,
+    onlyUncategorizedFilter,
+    myMember,
+  ]);
 
   const displayedExpenses =
     showAllTx || periodScope === 'month'
@@ -1274,33 +1328,17 @@ export function Groups({
                 </div>
               )}
 
-              {/* 4. Acciones generales */}
+              {/* 4. Acciones de grupo */}
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setImportOpen(true)}
-                    className="flex items-center gap-1.5 px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-white rounded-xl cursor-pointer"
-                  >
-                    <Upload className="w-4 h-4 text-sky-400" />
-                    Importar CSV de Settle Up
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setExportOpen(true)}
-                    className="flex items-center gap-1.5 px-3.5 py-2 bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-xs font-semibold text-emerald-300 rounded-xl cursor-pointer"
-                  >
-                    <Download className="w-4 h-4" />
-                    Exportar CSV (Settle Up)
-                  </button>
-                </div>
+                <span className="text-[11px] text-slate-400">
+                  Importar y exportar Settle Up ahora están accesibles directamente bajo la cabecera del grupo.
+                </span>
 
                 {isOwner && (
                   <button
                     type="button"
                     onClick={handleDeleteGroup}
-                    className="flex items-center gap-1.5 px-3.5 py-2 bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-xs font-semibold text-rose-300 rounded-xl cursor-pointer"
+                    className="flex items-center gap-1.5 px-3.5 py-2 bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-xs font-semibold text-rose-300 rounded-xl cursor-pointer ml-auto"
                   >
                     <Trash2 className="w-4 h-4" />
                     Eliminar grupo
@@ -1309,6 +1347,53 @@ export function Groups({
               </div>
             </div>
           )}
+
+          {/* BARRA ACCESIBLE DE ACCIONES RÁPIDAS DEL GRUPO */}
+          <div className="flex flex-wrap items-center justify-between gap-2.5 bg-slate-900/80 border border-slate-800 rounded-2xl px-3.5 py-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingExpense(null);
+                  setPrefillSettlement(null);
+                  setExpenseModalOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs rounded-xl transition cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                Añadir gasto
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setImportOpen(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-950 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-sky-300 rounded-xl transition cursor-pointer"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                Importar Settle Up
+              </button>
+
+              {expenses.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setExportOpen(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-950 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-emerald-300 rounded-xl transition cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Exportar Settle Up
+                </button>
+              )}
+            </div>
+
+            {expenses.length > 0 && (
+              <span className="text-[11px] text-slate-400">
+                Último gasto:{' '}
+                <strong className="text-slate-200">
+                  {formatRelativeDateES(expenses[0].expense_date)}
+                </strong>
+              </span>
+            )}
+          </div>
 
           {/* BARRA UNIFICADA: ACTIVIDAD / GRÁFICOS + FILTRO DE PERIODO */}
           <div className="space-y-3">
@@ -1408,16 +1493,32 @@ export function Groups({
                     </span>
                   </h3>
 
-                  <div className="flex items-center gap-2">
-                    {expenses.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    {otrosCountInScope > 0 && (
                       <button
                         type="button"
-                        onClick={() => setExportOpen(true)}
-                        title="Exportar CSV compatible con Settle Up"
-                        className="flex items-center gap-1.5 px-2.5 py-1 bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-300 text-xs font-semibold rounded-lg transition cursor-pointer"
+                        onClick={() => setOnlyUncategorizedFilter((v) => !v)}
+                        className={`px-2.5 py-1 rounded-lg text-xs font-semibold border transition cursor-pointer ${
+                          onlyUncategorizedFilter
+                            ? 'bg-amber-500/20 border-amber-500 text-amber-300'
+                            : 'bg-amber-500/10 border-amber-500/30 text-amber-300 hover:bg-amber-500/15'
+                        }`}
                       >
-                        <Download className="w-3.5 h-3.5" />
-                        <span className="hidden sm:inline">Exportar CSV</span>
+                        Por revisar ({otrosCountInScope})
+                      </button>
+                    )}
+
+                    {myMember && (
+                      <button
+                        type="button"
+                        onClick={() => setOnlyMineFilter((v) => !v)}
+                        className={`px-2.5 py-1 rounded-lg text-xs font-semibold border transition cursor-pointer ${
+                          onlyMineFilter
+                            ? 'bg-emerald-500/15 border-emerald-500 text-emerald-300'
+                            : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        Pagados por mí
                       </button>
                     )}
 
@@ -1919,6 +2020,11 @@ export function Groups({
             groupId={activeGroup.id}
             members={members}
             mySyncEnabled={Boolean(mySync?.sync_enabled && mySync?.workspace_id)}
+            defaultSyncSinceDate={
+              targetSyncWorkspace && Number(targetSyncWorkspace.initial_balance || 0) !== 0
+                ? '2026-11-01'
+                : ''
+            }
             onImported={async () => {
               await loadGroupDetails(activeGroup.id);
               onFinancesChanged();

@@ -8,6 +8,7 @@ import {
   Search,
   ChevronDown,
   ChevronUp,
+  AlertTriangle,
 } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import {
@@ -28,6 +29,7 @@ interface SettleUpImportModalProps {
   groupId: string;
   members: SplitGroupMember[];
   mySyncEnabled: boolean;
+  defaultSyncSinceDate?: string;
   onImported: () => void;
 }
 
@@ -59,15 +61,18 @@ export function SettleUpImportModal({
   groupId,
   members,
   mySyncEnabled,
+  defaultSyncSinceDate = '',
   onImported,
 }: SettleUpImportModalProps) {
   const [fileName, setFileName] = useState('');
   const [rows, setRows] = useState<EditableImportRow[]>([]);
   const [detectedNames, setDetectedNames] = useState<string[]>([]);
   const [nameMapping, setNameMapping] = useState<Record<string, string>>({});
-  const [syncHistorical, setSyncHistorical] = useState(false);
+  const [syncToFinances, setSyncToFinances] = useState(true);
+  const [syncSinceDate, setSyncSinceDate] = useState(defaultSyncSinceDate);
 
   const [showEditor, setShowEditor] = useState(false);
+  const [editorFilter, setEditorFilter] = useState<'all' | 'review'>('all');
   const [rowSearch, setRowSearch] = useState('');
 
   const [importing, setImporting] = useState(false);
@@ -78,15 +83,39 @@ export function SettleUpImportModal({
 
   const selectedRows = useMemo(() => rows.filter((r) => r.selected), [rows]);
 
+  const reviewCount = useMemo(
+    () => rows.filter((r) => r.selected && r.needsReview).length,
+    [rows]
+  );
+
+  const autoClassifiedCount = useMemo(
+    () =>
+      rows.filter(
+        (r) =>
+          r.type === 'expense' &&
+          !r.needsReview &&
+          r.categoryName !== 'Otros gastos'
+      ).length,
+    [rows]
+  );
+
+  const syncEligibleCount = useMemo(() => {
+    if (!mySyncEnabled || !syncToFinances) return 0;
+    return selectedRows.filter(
+      (r) => !syncSinceDate || r.dateISO >= syncSinceDate
+    ).length;
+  }, [mySyncEnabled, syncToFinances, selectedRows, syncSinceDate]);
+
   const filteredEditorRows = useMemo(() => {
     const q = rowSearch.trim().toLowerCase();
-    if (!q) return rows;
-    return rows.filter((r) =>
-      `${r.description} ${r.categoryName} ${r.whoPaid} ${r.dateISO}`
+    return rows.filter((r) => {
+      if (editorFilter === 'review' && !r.needsReview) return false;
+      if (!q) return true;
+      return `${r.description} ${r.categoryName} ${r.whoPaid} ${r.dateISO}`
         .toLowerCase()
-        .includes(q)
-    );
-  }, [rows, rowSearch]);
+        .includes(q);
+    });
+  }, [rows, rowSearch, editorFilter]);
 
   if (!open) return null;
 
@@ -95,8 +124,10 @@ export function SettleUpImportModal({
     setRows([]);
     setDetectedNames([]);
     setNameMapping({});
-    setSyncHistorical(false);
+    setSyncToFinances(true);
+    setSyncSinceDate(defaultSyncSinceDate);
     setShowEditor(false);
+    setEditorFilter('all');
     setRowSearch('');
     setError(null);
     setResult(null);
@@ -111,14 +142,17 @@ export function SettleUpImportModal({
     try {
       const parsed = await parseSettleUpFile(file);
       setFileName(file.name);
-      setRows(
-        parsed.rows.map((r, idx) => ({
-          ...r,
-          rowKey: idx,
-          selected: true,
-        }))
-      );
+      const mappedRows = parsed.rows.map((r, idx) => ({
+        ...r,
+        rowKey: idx,
+        selected: true,
+      }));
+      setRows(mappedRows);
+      const pendingReviews = mappedRows.some((r) => r.needsReview);
+      setShowEditor(pendingReviews);
+      setEditorFilter(pendingReviews ? 'review' : 'all');
       setDetectedNames(parsed.detectedNames);
+      setSyncSinceDate(defaultSyncSinceDate);
 
       const initialMap: Record<string, string> = {};
       for (const csvName of parsed.detectedNames) {
@@ -132,6 +166,7 @@ export function SettleUpImportModal({
         initialMap[csvName] = match ? match.id : '__create_guest__';
       }
       setNameMapping(initialMap);
+      setSyncToFinances(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Error leyendo el CSV.');
     }
@@ -139,7 +174,12 @@ export function SettleUpImportModal({
 
   function updateRow(
     rowKey: number,
-    patch: Partial<Pick<EditableImportRow, 'selected' | 'description' | 'categoryName' | 'dateISO'>>
+    patch: Partial<
+      Pick<
+        EditableImportRow,
+        'selected' | 'description' | 'categoryName' | 'dateISO' | 'needsReview'
+      >
+    >
   ) {
     setRows((prev) =>
       prev.map((r) => (r.rowKey === rowKey ? { ...r, ...patch } : r))
@@ -222,28 +262,48 @@ export function SettleUpImportModal({
         })),
       }));
 
+      const shouldSyncAny = mySyncEnabled && syncToFinances;
+      const itemsToSync = shouldSyncAny
+        ? payloadItems.filter(
+            (item) => !syncSinceDate || item.expense_date >= syncSinceDate
+          )
+        : [];
+      const itemsNoSync = shouldSyncAny
+        ? payloadItems.filter(
+            (item) => Boolean(syncSinceDate) && item.expense_date < syncSinceDate
+          )
+        : payloadItems;
+
       let totalInserted = 0;
       let totalSkipped = 0;
       const chunkSize = 100;
 
-      for (let i = 0; i < payloadItems.length; i += chunkSize) {
-        const chunk = payloadItems.slice(i, i + chunkSize);
-        const { data, error: rpcErr } = await supabase.rpc(
-          'import_split_expenses_batch',
-          {
-            p_group_id: groupId,
-            p_items: chunk,
-            p_sync_to_finances: syncHistorical,
-            p_batch_id: batchId,
-            p_filename: fileName || 'SettleUp.csv',
-          }
-        );
+      const sendChunks = async (
+        items: typeof payloadItems,
+        syncFlag: boolean
+      ) => {
+        for (let i = 0; i < items.length; i += chunkSize) {
+          const chunk = items.slice(i, i + chunkSize);
+          const { data, error: rpcErr } = await supabase.rpc(
+            'import_split_expenses_batch',
+            {
+              p_group_id: groupId,
+              p_items: chunk,
+              p_sync_to_finances: syncFlag,
+              p_batch_id: batchId,
+              p_filename: fileName || 'SettleUp.csv',
+            }
+          );
 
-        if (rpcErr) throw new Error(rpcErr.message);
-        const res = data as { inserted?: number; skipped?: number } | null;
-        totalInserted += res?.inserted ?? 0;
-        totalSkipped += res?.skipped ?? 0;
-      }
+          if (rpcErr) throw new Error(rpcErr.message);
+          const res = data as { inserted?: number; skipped?: number } | null;
+          totalInserted += res?.inserted ?? 0;
+          totalSkipped += res?.skipped ?? 0;
+        }
+      };
+
+      await sendChunks(itemsNoSync, false);
+      await sendChunks(itemsToSync, true);
 
       setResult({ inserted: totalInserted, skipped: totalSkipped });
       onImported();
@@ -330,22 +390,54 @@ export function SettleUpImportModal({
 
               {rows.length > 0 && (
                 <>
-                  <div className="grid grid-cols-2 gap-2.5 text-xs">
+                  <div className="grid grid-cols-3 gap-2 text-xs">
                     <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
                       <span className="text-slate-400 block">
-                        Seleccionados para importar
+                        Seleccionados
                       </span>
                       <span className="text-base font-bold text-white">
                         {selectedRows.length} / {rows.length}
                       </span>
                     </div>
                     <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
-                      <span className="text-slate-400 block">Gastos totales</span>
+                      <span className="text-slate-400 block">Autoclasificados</span>
                       <span className="text-base font-bold text-emerald-400">
-                        {formatEUR(totalVolume)}
+                        {autoClassifiedCount}
                       </span>
                     </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowEditor(true);
+                        setEditorFilter(reviewCount > 0 ? 'review' : 'all');
+                      }}
+                      className={`text-left border rounded-xl p-3 transition cursor-pointer ${
+                        reviewCount > 0
+                          ? 'bg-amber-500/10 border-amber-500/40 hover:bg-amber-500/15'
+                          : 'bg-slate-950 border-slate-800'
+                      }`}
+                    >
+                      <span className="text-slate-400 block">Por revisar</span>
+                      <span
+                        className={`text-base font-bold flex items-center gap-1 ${
+                          reviewCount > 0 ? 'text-amber-300' : 'text-emerald-400'
+                        }`}
+                      >
+                        {reviewCount > 0 && <AlertTriangle className="w-4 h-4" />}
+                        {reviewCount}
+                      </span>
+                    </button>
                   </div>
+                  <p className="text-[11px] text-slate-400 -mt-1.5">
+                    Gastos totales seleccionados:{' '}
+                    <strong className="text-white">{formatEUR(totalVolume)}</strong>
+                    {reviewCount > 0 && (
+                      <span className="text-amber-300">
+                        {' '}
+                        · Los {reviewCount} movimientos sin coincidencia automática están marcados abajo para que les asignes categoría.
+                      </span>
+                    )}
+                  </p>
 
                   {/* Emparejamiento de personas */}
                   <div className="bg-slate-950 border border-slate-800 rounded-2xl p-4 space-y-3">
@@ -405,7 +497,32 @@ export function SettleUpImportModal({
                     {showEditor && (
                       <div className="border-t border-slate-800 p-3 space-y-3">
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="relative flex-1 min-w-[180px]">
+                          <div className="flex items-center gap-1.5 text-[11px]">
+                            <button
+                              type="button"
+                              onClick={() => setEditorFilter('review')}
+                              className={`px-2.5 py-1 rounded-lg font-semibold border cursor-pointer ${
+                                editorFilter === 'review'
+                                  ? 'bg-amber-500/20 border-amber-500/40 text-amber-300'
+                                  : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-white'
+                              }`}
+                            >
+                              Por revisar ({reviewCount})
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEditorFilter('all')}
+                              className={`px-2.5 py-1 rounded-lg font-semibold border cursor-pointer ${
+                                editorFilter === 'all'
+                                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                                  : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-white'
+                              }`}
+                            >
+                              Todos ({rows.length})
+                            </button>
+                          </div>
+
+                          <div className="relative flex-1 min-w-[160px]">
                             <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
                             <input
                               type="text"
@@ -434,97 +551,139 @@ export function SettleUpImportModal({
                         </div>
 
                         <div className="max-h-64 overflow-y-auto space-y-1.5 pr-1">
-                          {filteredEditorRows.map((r) => (
-                            <div
-                              key={r.rowKey}
-                              className={`grid grid-cols-12 items-center gap-1.5 p-2 rounded-xl border text-xs ${
-                                r.selected
-                                  ? 'bg-slate-900 border-slate-800'
-                                  : 'bg-slate-950 border-slate-900 opacity-45'
-                              }`}
-                            >
-                              <input
-                                type="checkbox"
-                                checked={r.selected}
-                                onChange={(e) =>
-                                  updateRow(r.rowKey, { selected: e.target.checked })
-                                }
-                                className="col-span-1 w-4 h-4 accent-emerald-500 cursor-pointer"
-                              />
-                              <input
-                                type="date"
-                                value={r.dateISO}
-                                onChange={(e) =>
-                                  updateRow(r.rowKey, { dateISO: e.target.value })
-                                }
-                                className="col-span-3 bg-slate-950 border border-slate-800 rounded-lg px-1.5 py-1 text-[11px] text-slate-300"
-                              />
-                              <input
-                                type="text"
-                                value={r.description}
-                                onChange={(e) =>
-                                  updateRow(r.rowKey, { description: e.target.value })
-                                }
-                                placeholder="Concepto"
-                                className="col-span-3 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 text-[11px] text-white"
-                              />
-                              <select
-                                value={r.categoryName}
-                                onChange={(e) =>
-                                  updateRow(r.rowKey, { categoryName: e.target.value })
-                                }
-                                className="col-span-3 bg-slate-950 border border-slate-800 rounded-lg px-1.5 py-1 text-[11px] text-slate-200"
+                          {filteredEditorRows.length === 0 ? (
+                            <p className="text-center text-xs text-slate-400 py-4">
+                              No hay movimientos pendientes en esta vista.
+                            </p>
+                          ) : (
+                            filteredEditorRows.map((r) => (
+                              <div
+                                key={r.rowKey}
+                                className={`grid grid-cols-12 items-center gap-1.5 p-2 rounded-xl border text-xs ${
+                                  r.selected
+                                    ? r.needsReview
+                                      ? 'bg-slate-900 border-amber-500/40'
+                                      : 'bg-slate-900 border-slate-800'
+                                    : 'bg-slate-950 border-slate-900 opacity-45'
+                                }`}
                               >
-                                {!DEFAULT_EXPENSE_CATEGORY_NAMES.includes(
-                                  r.categoryName as (typeof DEFAULT_EXPENSE_CATEGORY_NAMES)[number]
-                                ) && (
-                                  <option value={r.categoryName}>
-                                    {r.categoryName}
-                                  </option>
-                                )}
-                                {DEFAULT_EXPENSE_CATEGORY_NAMES.map((cat) => (
-                                  <option key={cat} value={cat}>
-                                    {cat}
-                                  </option>
-                                ))}
-                              </select>
-                              <input
-                                type="number"
-                                step="0.01"
-                                min="0.01"
-                                defaultValue={r.totalAmount}
-                                onBlur={(e) =>
-                                  updateRowAmount(r.rowKey, e.target.value)
-                                }
-                                className="col-span-2 bg-slate-950 border border-slate-800 rounded-lg px-1.5 py-1 text-[11px] text-right font-semibold text-orange-300"
-                              />
-                            </div>
-                          ))}
+                                <input
+                                  type="checkbox"
+                                  checked={r.selected}
+                                  onChange={(e) =>
+                                    updateRow(r.rowKey, { selected: e.target.checked })
+                                  }
+                                  className="col-span-1 w-4 h-4 accent-emerald-500 cursor-pointer"
+                                />
+                                <input
+                                  type="date"
+                                  value={r.dateISO}
+                                  onChange={(e) =>
+                                    updateRow(r.rowKey, { dateISO: e.target.value })
+                                  }
+                                  className="col-span-3 bg-slate-950 border border-slate-800 rounded-lg px-1.5 py-1 text-[11px] text-slate-300"
+                                />
+                                <input
+                                  type="text"
+                                  value={r.description}
+                                  onChange={(e) =>
+                                    updateRow(r.rowKey, { description: e.target.value })
+                                  }
+                                  placeholder="Concepto"
+                                  className="col-span-3 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 text-[11px] text-white"
+                                />
+                                <select
+                                  value={r.categoryName}
+                                  onChange={(e) =>
+                                    updateRow(r.rowKey, {
+                                      categoryName: e.target.value,
+                                      needsReview: e.target.value === 'Otros gastos',
+                                    })
+                                  }
+                                  className={`col-span-3 bg-slate-950 border rounded-lg px-1.5 py-1 text-[11px] ${
+                                    r.needsReview
+                                      ? 'border-amber-500/50 text-amber-200'
+                                      : 'border-slate-800 text-slate-200'
+                                  }`}
+                                >
+                                  {!DEFAULT_EXPENSE_CATEGORY_NAMES.includes(
+                                    r.categoryName as (typeof DEFAULT_EXPENSE_CATEGORY_NAMES)[number]
+                                  ) && (
+                                    <option value={r.categoryName}>
+                                      {r.categoryName}
+                                    </option>
+                                  )}
+                                  {DEFAULT_EXPENSE_CATEGORY_NAMES.map((cat) => (
+                                    <option key={cat} value={cat}>
+                                      {cat}
+                                    </option>
+                                  ))}
+                                </select>
+                                <input
+                                  type="number"
+                                  step="0.01"
+                                  min="0.01"
+                                  defaultValue={r.totalAmount}
+                                  onBlur={(e) =>
+                                    updateRowAmount(r.rowKey, e.target.value)
+                                  }
+                                  className="col-span-2 bg-slate-950 border border-slate-800 rounded-lg px-1.5 py-1 text-[11px] text-right font-semibold text-orange-300"
+                                />
+                              </div>
+                            ))
+                          )}
                         </div>
                       </div>
                     )}
                   </div>
 
-                  {/* Opción de copiar histórico a finanzas */}
-                  <label className="flex items-start justify-between gap-3 p-3.5 bg-slate-950 border border-slate-800 rounded-xl cursor-pointer">
-                    <div>
-                      <p className="text-xs font-semibold text-white">
-                        Copiar también este histórico a mis Finanzas
-                      </p>
-                      <p className="text-[11px] text-slate-400 mt-0.5">
-                        {mySyncEnabled
-                          ? 'Si lo marcas, se añadirá tu parte de todos estos meses a tu cuenta conectada.'
-                          : 'Activa primero tu sincronización en el grupo si quieres que pasen a tus finanzas.'}
-                      </p>
-                    </div>
-                    <input
-                      type="checkbox"
-                      disabled={!mySyncEnabled}
-                      checked={syncHistorical}
-                      onChange={(e) => setSyncHistorical(e.target.checked)}
-                      className="w-4 h-4 accent-emerald-500 mt-0.5 cursor-pointer shrink-0"
-                    />
-                  </label>
+                  {/* Sincronización automática con Finanzas desde fecha de corte */}
+                  <div className="p-3.5 bg-slate-950 border border-slate-800 rounded-xl space-y-2.5">
+                    <label className="flex items-start justify-between gap-3 cursor-pointer">
+                      <div>
+                        <p className="text-xs font-semibold text-white">
+                          Sincronizar tu parte con tus Finanzas automáticamente
+                        </p>
+                        <p className="text-[11px] text-slate-400 mt-0.5">
+                          {mySyncEnabled
+                            ? `Activado por defecto. Se copiarán a tu cuenta conectada ${syncEligibleCount} de ${selectedRows.length} movimientos seleccionados.`
+                            : 'Activa primero tu sincronización en el grupo si quieres que pasen a tus finanzas.'}
+                        </p>
+                      </div>
+                      <input
+                        type="checkbox"
+                        disabled={!mySyncEnabled}
+                        checked={mySyncEnabled && syncToFinances}
+                        onChange={(e) => setSyncToFinances(e.target.checked)}
+                        className="w-4 h-4 accent-emerald-500 mt-0.5 cursor-pointer shrink-0"
+                      />
+                    </label>
+
+                    {mySyncEnabled && syncToFinances && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/80 text-[11px]">
+                        <span className="text-slate-400">
+                          Solo sincronizar desde fecha (vacío = todos):
+                        </span>
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="date"
+                            value={syncSinceDate}
+                            onChange={(e) => setSyncSinceDate(e.target.value)}
+                            className="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs text-white focus:outline-none focus:border-emerald-500"
+                          />
+                          {syncSinceDate && (
+                            <button
+                              type="button"
+                              onClick={() => setSyncSinceDate('')}
+                              className="text-slate-400 hover:text-white underline cursor-pointer"
+                            >
+                              Sincronizar todo
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
 
                   <button
                     type="button"
