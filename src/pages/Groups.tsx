@@ -958,7 +958,7 @@ export function Groups({
               autoFocus
               value={newGroupName}
               onChange={(e) => setNewGroupName(e.target.value)}
-              placeholder="Nombre del nuevo grupo (ej. Aguacate, Viaje, Piso...)"
+              placeholder="Nombre del nuevo grupo (ej. Viaje, Piso, Compras...)"
               className="flex-1 bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-emerald-500"
             />
             <div className="flex gap-2">
@@ -1032,7 +1032,7 @@ export function Groups({
                     <Link2 className="w-4 h-4" /> Tu conexión privada con Finanzas
                   </p>
                   <p className="text-[11px] text-slate-400 mt-0.5">
-                    Elige a qué cuenta (ej. <strong>JAVI</strong> o <strong>CASA</strong>) se enviará únicamente <strong>tu parte</strong> de cada gasto.
+                    Elige a qué cuenta (ej. <strong>Personal</strong> o <strong>Hogar</strong>) se enviará únicamente <strong>tu parte</strong> de cada gasto.
                   </p>
                 </div>
 
@@ -1264,7 +1264,7 @@ export function Groups({
                     type="text"
                     value={memberName}
                     onChange={(e) => setMemberName(e.target.value)}
-                    placeholder="Nombre (ej. Valle, Carlos...)"
+                    placeholder="Nombre (ej. Ana, Carlos...)"
                     className="bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500"
                   />
                   <input
@@ -2020,11 +2020,6 @@ export function Groups({
             groupId={activeGroup.id}
             members={members}
             mySyncEnabled={Boolean(mySync?.sync_enabled && mySync?.workspace_id)}
-            defaultSyncSinceDate={
-              targetSyncWorkspace && Number(targetSyncWorkspace.initial_balance || 0) !== 0
-                ? '2026-11-01'
-                : ''
-            }
             onImported={async () => {
               await loadGroupDetails(activeGroup.id);
               onFinancesChanged();
