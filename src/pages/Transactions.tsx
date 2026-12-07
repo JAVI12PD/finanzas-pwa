@@ -211,6 +211,14 @@ export function Transactions({
     catMap,
   ]);
 
+  const isUnfilteredAllScope =
+    scope === 'all' &&
+    typeFilter === 'all' &&
+    categoryFilter === 'all' &&
+    fixedFilter === 'all' &&
+    quickChip === 'all' &&
+    search.trim() === '';
+
   const filteredSummary = useMemo(() => {
     let income = 0;
     let expense = 0;
@@ -222,13 +230,18 @@ export function Transactions({
       else if (t.type === 'refund') expense -= amt;
       else if (t.type === 'investment') investment += amt;
     }
+    const txNet = Number((income - expense - investment).toFixed(2));
+    const initialBalance = isUnfilteredAllScope
+      ? Number(workspace.initial_balance || 0)
+      : 0;
     return {
       income: Number(income.toFixed(2)),
       expense: Number(expense.toFixed(2)),
       investment: Number(investment.toFixed(2)),
-      net: Number((income - expense - investment).toFixed(2)),
+      initialBalance: Number(initialBalance.toFixed(2)),
+      net: Number((txNet + initialBalance).toFixed(2)),
     };
-  }, [filtered]);
+  }, [filtered, isUnfilteredAllScope, workspace.initial_balance]);
 
   function toggleRowSelection(id: string) {
     setSelectedIds((prev) => {
@@ -641,8 +654,15 @@ export function Transactions({
                   Inversión: {formatEUR(filteredSummary.investment)}
                 </span>
               )}
+              {isUnfilteredAllScope && Math.abs(filteredSummary.initialBalance) > 0.005 && (
+                <span className="text-slate-400">
+                  Saldo inicial:{' '}
+                  {filteredSummary.initialBalance >= 0 ? '+' : ''}
+                  {formatEUR(filteredSummary.initialBalance)}
+                </span>
+              )}
               <span className="text-slate-300">
-                Caja neta:{' '}
+                {isUnfilteredAllScope ? 'Caja neta (con inicial):' : 'Caja neta:'}{' '}
                 <strong
                   className={
                     filteredSummary.net >= 0 ? 'text-emerald-300' : 'text-amber-300'

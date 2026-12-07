@@ -1326,9 +1326,9 @@ function parseSabadellMatrix(
       }
       needsReview = true;
     } else if (normConcept.startsWith('PRESTAMOS')) {
-      type = amountSigned >= 0 ? 'refund' : 'expense';
+      type = amountSigned >= 0 ? 'income' : 'expense';
       paymentMethod = 'Domiciliación';
-      suggestedCategoryName = 'Otros gastos';
+      suggestedCategoryName = amountSigned >= 0 ? 'Otros ingresos' : 'Otros gastos';
       isFixed = normConcept.includes('ADEUDO CUOTA');
       needsReview = true;
     } else if (normConcept.startsWith('IMPUESTOS')) {
