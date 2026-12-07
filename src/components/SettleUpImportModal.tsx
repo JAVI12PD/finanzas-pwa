@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   X,
   Upload,
@@ -14,13 +14,19 @@ import { supabase } from '../lib/supabase';
 import {
   DEFAULT_EXPENSE_CATEGORY_NAMES,
   type SplitGroupMember,
+  type Transaction,
 } from '../lib/types';
-import { parseSettleUpFile, type ParsedSettleUpRow } from '../lib/splitUtils';
+import {
+  findBankCandidatesForSplit,
+  parseSettleUpFile,
+  type ParsedSettleUpRow,
+} from '../lib/splitUtils';
 import { formatEUR } from '../lib/format';
 
 interface EditableImportRow extends ParsedSettleUpRow {
   rowKey: number;
   selected: boolean;
+  alreadyImported: boolean;
 }
 
 interface SettleUpImportModalProps {
@@ -28,8 +34,11 @@ interface SettleUpImportModalProps {
   onClose: () => void;
   groupId: string;
   members: SplitGroupMember[];
+  myMemberId?: string | null;
+  targetWorkspaceId?: string | null;
   mySyncEnabled: boolean;
   defaultSyncSinceDate?: string;
+  existingExternalRefs?: Set<string>;
   onImported: () => void;
 }
 
@@ -60,8 +69,11 @@ export function SettleUpImportModal({
   onClose,
   groupId,
   members,
+  myMemberId = null,
+  targetWorkspaceId = null,
   mySyncEnabled,
   defaultSyncSinceDate = '',
+  existingExternalRefs,
   onImported,
 }: SettleUpImportModalProps) {
   const [fileName, setFileName] = useState('');
@@ -70,18 +82,54 @@ export function SettleUpImportModal({
   const [nameMapping, setNameMapping] = useState<Record<string, string>>({});
   const [syncToFinances, setSyncToFinances] = useState(true);
   const [syncSinceDate, setSyncSinceDate] = useState(defaultSyncSinceDate);
+  const [wsBankTxs, setWsBankTxs] = useState<Transaction[]>([]);
+  const [removeMatchedBankDuplicates, setRemoveMatchedBankDuplicates] =
+    useState(true);
 
   const [showEditor, setShowEditor] = useState(false);
-  const [editorFilter, setEditorFilter] = useState<'all' | 'review'>('all');
+  const [editorFilter, setEditorFilter] = useState<'new' | 'review' | 'all'>('new');
   const [rowSearch, setRowSearch] = useState('');
 
   const [importing, setImporting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [result, setResult] = useState<{ inserted: number; skipped: number } | null>(
-    null
-  );
+  const [result, setResult] = useState<{
+    inserted: number;
+    skipped: number;
+    bankRemoved: number;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!open || !mySyncEnabled || !targetWorkspaceId) return;
+    let active = true;
+    supabase
+      .from('transactions')
+      .select('*')
+      .eq('workspace_id', targetWorkspaceId)
+      .is('split_expense_id', null)
+      .order('transaction_date', { ascending: false })
+      .limit(300)
+      .then(({ data }) => {
+        if (active && Array.isArray(data)) {
+          setWsBankTxs(data as Transaction[]);
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [open, mySyncEnabled, targetWorkspaceId]);
 
   const selectedRows = useMemo(() => rows.filter((r) => r.selected), [rows]);
+
+  const alreadyImportedCount = useMemo(
+    () => rows.filter((r) => r.alreadyImported).length,
+    [rows]
+  );
+
+  const newRowsCount = useMemo(
+    () => rows.filter((r) => !r.alreadyImported).length,
+    [rows]
+  );
 
   const reviewCount = useMemo(
     () => rows.filter((r) => r.selected && r.needsReview).length,
@@ -92,6 +140,7 @@ export function SettleUpImportModal({
     () =>
       rows.filter(
         (r) =>
+          !r.alreadyImported &&
           r.type === 'expense' &&
           !r.needsReview &&
           r.categoryName !== 'Otros gastos'
@@ -106,10 +155,66 @@ export function SettleUpImportModal({
     ).length;
   }, [mySyncEnabled, syncToFinances, selectedRows, syncSinceDate]);
 
+  const bankDuplicateMatches = useMemo(() => {
+    if (!mySyncEnabled || !targetWorkspaceId || !syncToFinances || !myMemberId) {
+      return [] as { rowKey: number; desc: string; amount: number; tx: Transaction }[];
+    }
+    if (wsBankTxs.length === 0) {
+      return [] as { rowKey: number; desc: string; amount: number; tx: Transaction }[];
+    }
+
+    const usedTxIds = new Set<string>();
+    const matches: { rowKey: number; desc: string; amount: number; tx: Transaction }[] =
+      [];
+
+    for (const r of selectedRows) {
+      if (r.alreadyImported || r.type !== 'expense') continue;
+      if (syncSinceDate && r.dateISO < syncSinceDate) continue;
+      if (nameMapping[r.whoPaid] !== myMemberId) continue;
+
+      const available = wsBankTxs.filter((tx) => !usedTxIds.has(tx.id));
+      const cands = findBankCandidatesForSplit({
+        modeType: 'expense',
+        amount: r.totalAmount,
+        referenceDateISO: r.dateISO,
+        direction: 'outbound',
+        conceptHint: r.description,
+        transactions: available,
+      }).filter((c) => c.isExactAmount);
+
+      if (cands.length > 0) {
+        usedTxIds.add(cands[0].tx.id);
+        matches.push({
+          rowKey: r.rowKey,
+          desc: r.description || r.categoryName,
+          amount: r.totalAmount,
+          tx: cands[0].tx,
+        });
+      }
+    }
+
+    return matches;
+  }, [
+    mySyncEnabled,
+    targetWorkspaceId,
+    syncToFinances,
+    myMemberId,
+    wsBankTxs,
+    selectedRows,
+    syncSinceDate,
+    nameMapping,
+  ]);
+
+  const bankMatchByRowKey = useMemo(
+    () => new Map(bankDuplicateMatches.map((m) => [m.rowKey, m.tx])),
+    [bankDuplicateMatches]
+  );
+
   const filteredEditorRows = useMemo(() => {
     const q = rowSearch.trim().toLowerCase();
     return rows.filter((r) => {
-      if (editorFilter === 'review' && !r.needsReview) return false;
+      if (editorFilter === 'new' && r.alreadyImported) return false;
+      if (editorFilter === 'review' && (!r.selected || !r.needsReview)) return false;
       if (!q) return true;
       return `${r.description} ${r.categoryName} ${r.whoPaid} ${r.dateISO}`
         .toLowerCase()
@@ -126,8 +231,9 @@ export function SettleUpImportModal({
     setNameMapping({});
     setSyncToFinances(true);
     setSyncSinceDate(defaultSyncSinceDate);
+    setRemoveMatchedBankDuplicates(true);
     setShowEditor(false);
-    setEditorFilter('all');
+    setEditorFilter('new');
     setRowSearch('');
     setError(null);
     setResult(null);
@@ -142,17 +248,33 @@ export function SettleUpImportModal({
     try {
       const parsed = await parseSettleUpFile(file);
       setFileName(file.name);
-      const mappedRows = parsed.rows.map((r, idx) => ({
-        ...r,
-        rowKey: idx,
-        selected: true,
-      }));
+      const alreadySet = existingExternalRefs ?? new Set<string>();
+      const mappedRows = parsed.rows.map((r, idx) => {
+        const alreadyImported = Boolean(
+          r.externalRef && alreadySet.has(r.externalRef)
+        );
+        return {
+          ...r,
+          rowKey: idx,
+          alreadyImported,
+          selected: !alreadyImported,
+        };
+      });
       setRows(mappedRows);
-      const pendingReviews = mappedRows.some((r) => r.needsReview);
+      const pendingReviews = mappedRows.some(
+        (r) => !r.alreadyImported && r.needsReview
+      );
       setShowEditor(pendingReviews);
-      setEditorFilter(pendingReviews ? 'review' : 'all');
+      setEditorFilter(
+        pendingReviews
+          ? 'review'
+          : mappedRows.some((r) => !r.alreadyImported)
+            ? 'new'
+            : 'all'
+      );
       setDetectedNames(parsed.detectedNames);
       setSyncSinceDate(defaultSyncSinceDate);
+      setRemoveMatchedBankDuplicates(true);
 
       const initialMap: Record<string, string> = {};
       for (const csvName of parsed.detectedNames) {
@@ -305,7 +427,23 @@ export function SettleUpImportModal({
       await sendChunks(itemsNoSync, false);
       await sendChunks(itemsToSync, true);
 
-      setResult({ inserted: totalInserted, skipped: totalSkipped });
+      let bankRemoved = 0;
+      if (removeMatchedBankDuplicates && bankDuplicateMatches.length > 0) {
+        const txIds = bankDuplicateMatches.map((m) => m.tx.id);
+        const { error: delErr } = await supabase
+          .from('transactions')
+          .delete()
+          .in('id', txIds);
+        if (!delErr) {
+          bankRemoved = txIds.length;
+        }
+      }
+
+      setResult({
+        inserted: totalInserted,
+        skipped: totalSkipped + rows.filter((r) => !r.selected && r.alreadyImported).length,
+        bankRemoved,
+      });
       onImported();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Error durante la importación.');
@@ -350,7 +488,15 @@ export function SettleUpImportModal({
                   <strong className="text-emerald-400">{result.inserted}</strong>{' '}
                   movimientos importados ·{' '}
                   <strong className="text-slate-200">{result.skipped}</strong>{' '}
-                  duplicados omitidos.
+                  ya existentes omitidos
+                  {result.bankRemoved > 0 && (
+                    <>
+                      {' · '}
+                      <strong className="text-sky-300">{result.bankRemoved}</strong>{' '}
+                      duplicado(s) del banco conciliado(s)
+                    </>
+                  )}
+                  .
                 </p>
                 <p className="text-[11px] text-slate-500 mt-2">
                   Si necesitas deshacer esta carga, podrás revertirla en 1 clic desde{' '}
@@ -390,13 +536,17 @@ export function SettleUpImportModal({
 
               {rows.length > 0 && (
                 <>
-                  <div className="grid grid-cols-3 gap-2 text-xs">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
                     <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
-                      <span className="text-slate-400 block">
-                        Seleccionados
-                      </span>
+                      <span className="text-slate-400 block">Nuevos a subir</span>
                       <span className="text-base font-bold text-white">
-                        {selectedRows.length} / {rows.length}
+                        {selectedRows.length} / {newRowsCount}
+                      </span>
+                    </div>
+                    <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
+                      <span className="text-slate-400 block">Ya en el grupo</span>
+                      <span className="text-base font-bold text-slate-300">
+                        {alreadyImportedCount}
                       </span>
                     </div>
                     <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
@@ -409,7 +559,13 @@ export function SettleUpImportModal({
                       type="button"
                       onClick={() => {
                         setShowEditor(true);
-                        setEditorFilter(reviewCount > 0 ? 'review' : 'all');
+                        setEditorFilter(
+                          reviewCount > 0
+                            ? 'review'
+                            : newRowsCount > 0
+                              ? 'new'
+                              : 'all'
+                        );
                       }}
                       className={`text-left border rounded-xl p-3 transition cursor-pointer ${
                         reviewCount > 0
@@ -429,12 +585,18 @@ export function SettleUpImportModal({
                     </button>
                   </div>
                   <p className="text-[11px] text-slate-400 -mt-1.5">
-                    Gastos totales seleccionados:{' '}
+                    Gastos nuevos seleccionados:{' '}
                     <strong className="text-white">{formatEUR(totalVolume)}</strong>
+                    {alreadyImportedCount > 0 && (
+                      <span className="text-slate-400">
+                        {' '}
+                        · {alreadyImportedCount} filas del CSV ya estaban en el grupo y se omitirán automáticamente.
+                      </span>
+                    )}
                     {reviewCount > 0 && (
                       <span className="text-amber-300">
                         {' '}
-                        · Los {reviewCount} movimientos sin coincidencia automática están marcados abajo para que les asignes categoría.
+                        · Los {reviewCount} movimientos sin coincidencia automática están marcados abajo para asignarles categoría.
                       </span>
                     )}
                   </p>
@@ -500,6 +662,17 @@ export function SettleUpImportModal({
                           <div className="flex items-center gap-1.5 text-[11px]">
                             <button
                               type="button"
+                              onClick={() => setEditorFilter('new')}
+                              className={`px-2.5 py-1 rounded-lg font-semibold border cursor-pointer ${
+                                editorFilter === 'new'
+                                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                                  : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-white'
+                              }`}
+                            >
+                              Nuevos ({newRowsCount})
+                            </button>
+                            <button
+                              type="button"
                               onClick={() => setEditorFilter('review')}
                               className={`px-2.5 py-1 rounded-lg font-semibold border cursor-pointer ${
                                 editorFilter === 'review'
@@ -514,7 +687,7 @@ export function SettleUpImportModal({
                               onClick={() => setEditorFilter('all')}
                               className={`px-2.5 py-1 rounded-lg font-semibold border cursor-pointer ${
                                 editorFilter === 'all'
-                                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                                  ? 'bg-sky-500/15 border-sky-500/40 text-sky-300'
                                   : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-white'
                               }`}
                             >
@@ -556,81 +729,100 @@ export function SettleUpImportModal({
                               No hay movimientos pendientes en esta vista.
                             </p>
                           ) : (
-                            filteredEditorRows.map((r) => (
-                              <div
-                                key={r.rowKey}
-                                className={`grid grid-cols-12 items-center gap-1.5 p-2 rounded-xl border text-xs ${
-                                  r.selected
-                                    ? r.needsReview
-                                      ? 'bg-slate-900 border-amber-500/40'
-                                      : 'bg-slate-900 border-slate-800'
-                                    : 'bg-slate-950 border-slate-900 opacity-45'
-                                }`}
-                              >
-                                <input
-                                  type="checkbox"
-                                  checked={r.selected}
-                                  onChange={(e) =>
-                                    updateRow(r.rowKey, { selected: e.target.checked })
-                                  }
-                                  className="col-span-1 w-4 h-4 accent-emerald-500 cursor-pointer"
-                                />
-                                <input
-                                  type="date"
-                                  value={r.dateISO}
-                                  onChange={(e) =>
-                                    updateRow(r.rowKey, { dateISO: e.target.value })
-                                  }
-                                  className="col-span-3 bg-slate-950 border border-slate-800 rounded-lg px-1.5 py-1 text-[11px] text-slate-300"
-                                />
-                                <input
-                                  type="text"
-                                  value={r.description}
-                                  onChange={(e) =>
-                                    updateRow(r.rowKey, { description: e.target.value })
-                                  }
-                                  placeholder="Concepto"
-                                  className="col-span-3 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 text-[11px] text-white"
-                                />
-                                <select
-                                  value={r.categoryName}
-                                  onChange={(e) =>
-                                    updateRow(r.rowKey, {
-                                      categoryName: e.target.value,
-                                      needsReview: e.target.value === 'Otros gastos',
-                                    })
-                                  }
-                                  className={`col-span-3 bg-slate-950 border rounded-lg px-1.5 py-1 text-[11px] ${
-                                    r.needsReview
-                                      ? 'border-amber-500/50 text-amber-200'
-                                      : 'border-slate-800 text-slate-200'
+                            filteredEditorRows.map((r) => {
+                              const bankMatch = bankMatchByRowKey.get(r.rowKey);
+                              return (
+                                <div
+                                  key={r.rowKey}
+                                  className={`p-2 rounded-xl border text-xs space-y-1 ${
+                                    r.selected
+                                      ? r.needsReview
+                                        ? 'bg-slate-900 border-amber-500/40'
+                                        : 'bg-slate-900 border-slate-800'
+                                      : 'bg-slate-950 border-slate-900 opacity-50'
                                   }`}
                                 >
-                                  {!DEFAULT_EXPENSE_CATEGORY_NAMES.includes(
-                                    r.categoryName as (typeof DEFAULT_EXPENSE_CATEGORY_NAMES)[number]
-                                  ) && (
-                                    <option value={r.categoryName}>
-                                      {r.categoryName}
-                                    </option>
+                                  <div className="grid grid-cols-12 items-center gap-1.5">
+                                    <input
+                                      type="checkbox"
+                                      checked={r.selected}
+                                      onChange={(e) =>
+                                        updateRow(r.rowKey, { selected: e.target.checked })
+                                      }
+                                      className="col-span-1 w-4 h-4 accent-emerald-500 cursor-pointer"
+                                    />
+                                    <input
+                                      type="date"
+                                      value={r.dateISO}
+                                      onChange={(e) =>
+                                        updateRow(r.rowKey, { dateISO: e.target.value })
+                                      }
+                                      className="col-span-3 bg-slate-950 border border-slate-800 rounded-lg px-1.5 py-1 text-[11px] text-slate-300"
+                                    />
+                                    <input
+                                      type="text"
+                                      value={r.description}
+                                      onChange={(e) =>
+                                        updateRow(r.rowKey, { description: e.target.value })
+                                      }
+                                      placeholder="Concepto"
+                                      className="col-span-3 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 text-[11px] text-white"
+                                    />
+                                    <select
+                                      value={r.categoryName}
+                                      onChange={(e) =>
+                                        updateRow(r.rowKey, {
+                                          categoryName: e.target.value,
+                                          needsReview: e.target.value === 'Otros gastos',
+                                        })
+                                      }
+                                      className={`col-span-3 bg-slate-950 border rounded-lg px-1.5 py-1 text-[11px] ${
+                                        r.needsReview
+                                          ? 'border-amber-500/50 text-amber-200'
+                                          : 'border-slate-800 text-slate-200'
+                                      }`}
+                                    >
+                                      {!DEFAULT_EXPENSE_CATEGORY_NAMES.includes(
+                                        r.categoryName as (typeof DEFAULT_EXPENSE_CATEGORY_NAMES)[number]
+                                      ) && (
+                                        <option value={r.categoryName}>
+                                          {r.categoryName}
+                                        </option>
+                                      )}
+                                      {DEFAULT_EXPENSE_CATEGORY_NAMES.map((cat) => (
+                                        <option key={cat} value={cat}>
+                                          {cat}
+                                        </option>
+                                      ))}
+                                    </select>
+                                    <input
+                                      type="number"
+                                      step="0.01"
+                                      min="0.01"
+                                      defaultValue={r.totalAmount}
+                                      onBlur={(e) =>
+                                        updateRowAmount(r.rowKey, e.target.value)
+                                      }
+                                      className="col-span-2 bg-slate-950 border border-slate-800 rounded-lg px-1.5 py-1 text-[11px] text-right font-semibold text-orange-300"
+                                    />
+                                  </div>
+                                  {(r.alreadyImported || bankMatch) && (
+                                    <div className="flex flex-wrap items-center gap-1.5 pl-6 text-[10px]">
+                                      {r.alreadyImported && (
+                                        <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">
+                                          Ya en grupo (se omitirá)
+                                        </span>
+                                      )}
+                                      {bankMatch && (
+                                        <span className="px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/30 text-sky-300">
+                                          En tu banco: {bankMatch.description} ({bankMatch.transaction_date})
+                                        </span>
+                                      )}
+                                    </div>
                                   )}
-                                  {DEFAULT_EXPENSE_CATEGORY_NAMES.map((cat) => (
-                                    <option key={cat} value={cat}>
-                                      {cat}
-                                    </option>
-                                  ))}
-                                </select>
-                                <input
-                                  type="number"
-                                  step="0.01"
-                                  min="0.01"
-                                  defaultValue={r.totalAmount}
-                                  onBlur={(e) =>
-                                    updateRowAmount(r.rowKey, e.target.value)
-                                  }
-                                  className="col-span-2 bg-slate-950 border border-slate-800 rounded-lg px-1.5 py-1 text-[11px] text-right font-semibold text-orange-300"
-                                />
-                              </div>
-                            ))
+                                </div>
+                              );
+                            })
                           )}
                         </div>
                       </div>
@@ -685,6 +877,43 @@ export function SettleUpImportModal({
                     )}
                   </div>
 
+                  {bankDuplicateMatches.length > 0 && (
+                    <div className="p-3.5 bg-sky-500/10 border border-sky-500/30 rounded-xl space-y-2">
+                      <label className="flex items-start justify-between gap-3 cursor-pointer">
+                        <div>
+                          <p className="text-xs font-semibold text-sky-200">
+                            Conciliar y quitar {bankDuplicateMatches.length}{' '}
+                            cargo(s) duplicado(s) de tu banco
+                          </p>
+                          <p className="text-[11px] text-sky-300/85 mt-0.5">
+                            Ya están en tus Movimientos bancarios y se reemplazarán por tu parte exacta del grupo:
+                          </p>
+                          <ul className="mt-1 space-y-0.5 text-[11px] text-slate-300">
+                            {bankDuplicateMatches.slice(0, 4).map((m) => (
+                              <li key={m.rowKey}>
+                                • {m.desc} ({formatEUR(m.amount)}) ↔{' '}
+                                <strong>{m.tx.description}</strong> ({m.tx.transaction_date})
+                              </li>
+                            ))}
+                            {bankDuplicateMatches.length > 4 && (
+                              <li>
+                                • Y {bankDuplicateMatches.length - 4} más...
+                              </li>
+                            )}
+                          </ul>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={removeMatchedBankDuplicates}
+                          onChange={(e) =>
+                            setRemoveMatchedBankDuplicates(e.target.checked)
+                          }
+                          className="w-4 h-4 accent-sky-400 mt-0.5 cursor-pointer shrink-0"
+                        />
+                      </label>
+                    </div>
+                  )}
+
                   <button
                     type="button"
                     disabled={importing || selectedRows.length === 0}
@@ -693,7 +922,9 @@ export function SettleUpImportModal({
                   >
                     {importing
                       ? 'Importando movimientos...'
-                      : `Importar ${selectedRows.length} movimientos`}
+                      : selectedRows.length === 0
+                        ? 'Todos los movimientos de este CSV ya están en el grupo'
+                        : `Importar ${selectedRows.length} movimientos nuevos`}
                   </button>
                 </>
               )}

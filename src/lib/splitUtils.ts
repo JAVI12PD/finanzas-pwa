@@ -147,8 +147,6 @@ export function calculateSyncedGroupsBalance(
   let net = 0;
   for (const exp of splitContext.expenses) {
     if (!splitContext.syncedGroupIds.has(exp.group_id)) continue;
-    const minStartDate = splitContext.syncStartDateByGroup?.get(exp.group_id);
-    if (minStartDate && exp.expense_date < minStartDate) continue;
     if (cutoffDateISO && exp.expense_date > cutoffDateISO) continue;
     if (splitContext.myMemberIds.has(exp.paid_by_member_id)) {
       net += Number(exp.total_amount);

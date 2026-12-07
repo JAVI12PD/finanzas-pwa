@@ -136,6 +136,7 @@ export function Groups({
   const [syncStartDate, setSyncStartDate] = useState('');
   const [savingSync, setSavingSync] = useState(false);
   const [syncMsg, setSyncMsg] = useState<string | null>(null);
+  const [batchMsg, setBatchMsg] = useState<{ type: 'error' | 'ok'; text: string } | null>(null);
   const [revertingBatchId, setRevertingBatchId] = useState<string | null>(null);
 
   // Filtro temporal del grupo
@@ -246,6 +247,7 @@ export function Groups({
   useEffect(() => {
     if (activeGroupId) {
       setSyncMsg(null);
+      setBatchMsg(null);
       setMemberError(null);
       setMemberSuccess(null);
       setLinkingMemberId(null);
@@ -349,6 +351,16 @@ export function Groups({
 
     return Array.from(map.values());
   }, [expenses]);
+
+  const existingExternalRefs = useMemo(
+    () =>
+      new Set(
+        expenses
+          .map((e) => e.external_ref)
+          .filter((v): v is string => Boolean(v))
+      ),
+    [expenses]
+  );
 
   const { balances, debts } = useMemo(
     () => calculateGroupBalances(members, expenses),
@@ -678,6 +690,15 @@ export function Groups({
 
   async function handleSaveSync(backfill: boolean) {
     if (!activeGroup) return;
+    if (backfill && syncEnabled && !syncStartDate && expenses.length > 0) {
+      const targetName =
+        workspaces.find((w) => w.id === syncWorkspaceId)?.name ?? 'tu cuenta';
+      const okBackfillAll = window.confirm(
+        `No has indicado fecha en "Solo sincronizar gastos con Finanzas desde". Se copiarán TODOS los gastos históricos de "${activeGroup.name}" (${expenses.length} movimientos) a "${targetName}".\n\nSi tus movimientos antiguos ya estaban en tu banco, indica primero la fecha de corte (ej. 01/11/2026) y pulsa "Guardar".\n\n¿Seguro que quieres copiar todo el histórico?`
+      );
+      if (!okBackfillAll) return;
+    }
+
     setSavingSync(true);
     setSyncMsg(null);
 
@@ -750,6 +771,7 @@ export function Groups({
     if (!ok) return;
 
     setRevertingBatchId(batchId);
+    setBatchMsg(null);
     const { data, error } = await supabase.rpc('revert_split_import_batch', {
       p_group_id: activeGroup.id,
       p_batch_id: batchId,
@@ -757,11 +779,22 @@ export function Groups({
     setRevertingBatchId(null);
 
     if (error) {
-      setSyncMsg('Error al revertir: ' + error.message);
+      setBatchMsg({ type: 'error', text: 'Error al revertir: ' + error.message });
       return;
     }
 
-    setSyncMsg(`Carga revertida: ${Number(data ?? 0)} movimientos eliminados.`);
+    const deletedCount = Number(data ?? 0);
+    setBatchMsg(
+      deletedCount > 0
+        ? {
+            type: 'ok',
+            text: `Carga revertida: ${deletedCount} movimientos eliminados del grupo y Finanzas.`,
+          }
+        : {
+            type: 'error',
+            text: 'No se encontró ningún movimiento para revertir en esta carga.',
+          }
+    );
     await loadGroupDetails(activeGroup.id);
     onFinancesChanged();
   }
@@ -1101,7 +1134,7 @@ export function Groups({
                 </div>
                 {syncEnabled && (
                   <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px] text-slate-400">
-                    <span>Ignorar en Efectivo de bancos deudas anteriores a:</span>
+                    <span>Solo sincronizar gastos con Finanzas desde:</span>
                     <input
                       type="date"
                       value={syncStartDate}
@@ -1313,43 +1346,54 @@ export function Groups({
               </div>
 
               {/* 3. Cargas CSV importadas (con reversión completa en 1 clic) */}
-              {importBatches.length > 0 && isOwner && (
+              {(importBatches.length > 0 || batchMsg) && isOwner && (
                 <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-2.5">
                   <p className="text-xs font-bold text-amber-400 flex items-center gap-1.5">
                     <FileSpreadsheet className="w-4 h-4" /> Cargas CSV importadas
                   </p>
-                  <div className="space-y-2">
-                    {importBatches.map((batch) => (
-                      <div
-                        key={batch.batchId}
-                        className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-xs"
-                      >
-                        <div>
-                          <p className="font-semibold text-white">{batch.filename}</p>
-                          <p className="text-[11px] text-slate-400">
-                            {batch.count} movimientos · {formatEUR(batch.total)}
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          disabled={revertingBatchId === batch.batchId}
-                          onClick={() =>
-                            handleRevertBatch(
-                              batch.batchId,
-                              batch.filename,
-                              batch.count
-                            )
-                          }
-                          className="flex items-center gap-1 px-3 py-1.5 bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 font-semibold rounded-lg cursor-pointer"
+                  {importBatches.length > 0 && (
+                    <div className="space-y-2">
+                      {importBatches.map((batch) => (
+                        <div
+                          key={batch.batchId}
+                          className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-xs"
                         >
-                          <RotateCcw className="w-3.5 h-3.5" />
-                          {revertingBatchId === batch.batchId
-                            ? 'Revirtiendo...'
-                            : 'Revertir carga'}
-                        </button>
-                      </div>
-                    ))}
-                  </div>
+                          <div>
+                            <p className="font-semibold text-white">{batch.filename}</p>
+                            <p className="text-[11px] text-slate-400">
+                              {batch.count} movimientos · {formatEUR(batch.total)}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={revertingBatchId === batch.batchId}
+                            onClick={() =>
+                              handleRevertBatch(
+                                batch.batchId,
+                                batch.filename,
+                                batch.count
+                              )
+                            }
+                            className="flex items-center gap-1 px-3 py-1.5 bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 font-semibold rounded-lg cursor-pointer"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            {revertingBatchId === batch.batchId
+                              ? 'Revirtiendo...'
+                              : 'Revertir carga'}
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {batchMsg && (
+                    <p
+                      className={`text-xs ${
+                        batchMsg.type === 'error' ? 'text-rose-400' : 'text-emerald-300'
+                      }`}
+                    >
+                      {batchMsg.text}
+                    </p>
+                  )}
                 </div>
               )}
 
@@ -2044,7 +2088,13 @@ export function Groups({
             onClose={() => setImportOpen(false)}
             groupId={activeGroup.id}
             members={members}
+            myMemberId={myMember?.id ?? null}
+            targetWorkspaceId={
+              mySync?.sync_enabled ? mySync.workspace_id ?? null : null
+            }
             mySyncEnabled={Boolean(mySync?.sync_enabled && mySync?.workspace_id)}
+            defaultSyncSinceDate={mySync?.sync_start_date ?? ''}
+            existingExternalRefs={existingExternalRefs}
             onImported={async () => {
               await loadGroupDetails(activeGroup.id);
               onFinancesChanged();
