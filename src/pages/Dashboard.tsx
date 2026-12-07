@@ -45,6 +45,7 @@ import { calculateSyncedGroupsBalance } from '../lib/splitUtils';
 import { isTransactionNeedsReview } from '../lib/importRules';
 import { MonthStrip } from '../components/MonthStrip';
 import { BudgetQuickModal } from '../components/BudgetQuickModal';
+import { HelpToggle } from '../components/HelpToggle';
 
 export interface TransactionNavigationFilters {
   scope?: 'month' | 'all';
@@ -801,9 +802,17 @@ export function Dashboard({
       <div className="bg-gradient-to-br from-emerald-500/12 via-slate-900 to-slate-900 border border-emerald-500/30 rounded-2xl p-5 space-y-4">
         <div className="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-4">
           <div>
-            <div className="flex items-center gap-2 text-emerald-400 text-xs font-semibold uppercase tracking-wider">
+            <div className="flex flex-wrap items-center gap-2 text-emerald-400 text-xs font-semibold uppercase tracking-wider">
               <Landmark className="w-4 h-4" />
-              Patrimonio registrado ({workspace.name}) · {periodTitleLabel}
+              <span>
+                Patrimonio registrado ({workspace.name}) · {periodTitleLabel}
+              </span>
+              <HelpToggle
+                guideKeys={['dashboard_liquidity_split']}
+                buttonLabel="¿Cómo se calcula?"
+                compact
+                className="normal-case tracking-normal"
+              />
             </div>
             <p className="text-3xl sm:text-4xl font-extrabold text-white mt-1 tabular-nums">
               {formatEUR(accumulatedStats.totalAccumulated)}

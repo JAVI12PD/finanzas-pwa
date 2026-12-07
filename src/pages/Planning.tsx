@@ -22,6 +22,7 @@ import type {
 import { Recurring } from './Recurring';
 import { Goals } from './Goals';
 import { formatEUR } from '../lib/format';
+import { HelpToggle } from '../components/HelpToggle';
 
 export type PlanningSubTab = 'recurring' | 'goals' | 'rules';
 
@@ -224,17 +225,25 @@ export function Planning({
               </p>
             </div>
 
-            <button
-              type="button"
-              onClick={() => {
-                setRuleError(null);
-                setShowNewRule((v) => !v);
-              }}
-              className="flex items-center gap-1.5 px-3.5 py-2 bg-emerald-500 hover:bg-emerald-400 rounded-xl text-xs font-semibold text-slate-950 cursor-pointer self-start sm:self-auto"
-            >
-              <Plus className="w-4 h-4" />
-              Nueva regla
-            </button>
+            <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+              <HelpToggle
+                guideKeys={['planning_rules_and_initial', 'tx_types_refund_transfer']}
+                buttonLabel="Guía de reglas"
+                modalTitle="Guía de reglas automáticas"
+                compact
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  setRuleError(null);
+                  setShowNewRule((v) => !v);
+                }}
+                className="flex items-center gap-1.5 px-3.5 py-2 bg-emerald-500 hover:bg-emerald-400 rounded-xl text-xs font-semibold text-slate-950 cursor-pointer"
+              >
+                <Plus className="w-4 h-4" />
+                Nueva regla
+              </button>
+            </div>
           </div>
 
           {showNewRule && (

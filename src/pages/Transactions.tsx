@@ -39,6 +39,7 @@ import {
   suggestPatternFromConcept,
 } from '../lib/importRules';
 import { MonthStrip } from '../components/MonthStrip';
+import { HelpToggle } from '../components/HelpToggle';
 import type { TransactionNavigationFilters } from './Dashboard';
 
 export type QuickTxChip = 'all' | 'review' | 'split' | 'bank';
@@ -459,6 +460,12 @@ export function Transactions({
             <Download className="w-4 h-4 text-emerald-400" />
             Exportar CSV ({filtered.length})
           </button>
+
+          <HelpToggle
+            guideKeys={['bank_upload_vs_revert', 'tx_types_refund_transfer']}
+            buttonLabel="Guía rápida"
+            modalTitle="Guía de extractos y tipos"
+          />
         </div>
       </div>
 

@@ -44,6 +44,7 @@ import {
 } from '../lib/importRules';
 import { calculateSyncedGroupsBalance } from '../lib/splitUtils';
 import { formatDateES, formatEUR } from '../lib/format';
+import { HelpToggle } from './HelpToggle';
 
 interface LoadedFileEntry {
   key: string;
@@ -1223,7 +1224,17 @@ export function BankImportModal({
                         ))}
                       </div>
 
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <HelpToggle
+                          guideKeys={[
+                            'bank_csv_badges',
+                            'bank_upload_vs_revert',
+                            'tx_types_refund_transfer',
+                          ]}
+                          buttonLabel="Etiquetas"
+                          modalTitle="Guía del importador bancario"
+                          compact
+                        />
                         <button
                           type="button"
                           onClick={() => toggleAllVisible(true)}

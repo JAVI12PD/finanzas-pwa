@@ -57,6 +57,7 @@ import { SplitExpenseModal } from '../components/SplitExpenseModal';
 import { SettleUpImportModal } from '../components/SettleUpImportModal';
 import { SettleUpExportModal } from '../components/SettleUpExportModal';
 import { MonthStrip } from '../components/MonthStrip';
+import { HelpToggle } from '../components/HelpToggle';
 
 interface GroupsProps {
   userId: string;
@@ -1065,13 +1066,21 @@ export function Groups({
 
               {/* 1. Conexión privada con Finanzas */}
               <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-3">
-                <div>
-                  <p className="text-xs font-bold text-emerald-400 flex items-center gap-1.5">
-                    <Link2 className="w-4 h-4" /> Tu conexión privada con Finanzas
-                  </p>
-                  <p className="text-[11px] text-slate-400 mt-0.5">
-                    Elige a qué cuenta (ej. <strong>Personal</strong> o <strong>Hogar</strong>) se enviará únicamente <strong>tu parte</strong> de cada gasto.
-                  </p>
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-bold text-emerald-400 flex items-center gap-1.5">
+                      <Link2 className="w-4 h-4" /> Tu conexión privada con Finanzas
+                    </p>
+                    <p className="text-[11px] text-slate-400 mt-0.5">
+                      Elige a qué cuenta (ej. <strong>Personal</strong> o <strong>Hogar</strong>) se enviará únicamente <strong>tu parte</strong> de cada gasto.
+                    </p>
+                  </div>
+                  <HelpToggle
+                    guideKeys={['sync_auto', 'sync_start_date', 'sync_backfill']}
+                    buttonLabel="Guía de sincronización"
+                    modalTitle="Cómo funciona la sincronización"
+                    compact
+                  />
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
@@ -1348,9 +1357,17 @@ export function Groups({
               {/* 3. Cargas CSV importadas (con reversión completa en 1 clic) */}
               {(importBatches.length > 0 || batchMsg) && isOwner && (
                 <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-2.5">
-                  <p className="text-xs font-bold text-amber-400 flex items-center gap-1.5">
-                    <FileSpreadsheet className="w-4 h-4" /> Cargas CSV importadas
-                  </p>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs font-bold text-amber-400 flex items-center gap-1.5">
+                      <FileSpreadsheet className="w-4 h-4" /> Cargas CSV importadas
+                    </p>
+                    <HelpToggle
+                      guideKeys={['csv_settleup_reupload', 'settleup_sync_and_bank_match']}
+                      buttonLabel="¿Subir encima o Revertir?"
+                      modalTitle="Cargas CSV de Settle Up"
+                      compact
+                    />
+                  </div>
                   {importBatches.length > 0 && (
                     <div className="space-y-2">
                       {importBatches.map((batch) => (
@@ -1765,10 +1782,17 @@ export function Groups({
               </section>
 
               <section className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-sm font-semibold text-slate-300">
-                    Deudas actuales
-                  </h3>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <h3 className="text-sm font-semibold text-slate-300">
+                      Deudas actuales
+                    </h3>
+                    <HelpToggle
+                      guideKeys={['settle_debts']}
+                      buttonLabel="Cómo funciona Saldar"
+                      compact
+                    />
+                  </div>
                   <span className="text-[11px] text-slate-500">
                     Balance acumulado real
                   </span>

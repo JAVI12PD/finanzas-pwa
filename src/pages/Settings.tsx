@@ -25,6 +25,7 @@ import type {
 import { CategoryIcon } from '../lib/icons';
 import { exportTransactionsToCSV, formatEUR } from '../lib/format';
 import { IconPicker } from '../components/IconPicker';
+import { HelpToggle } from '../components/HelpToggle';
 
 interface SettingsProps {
   profile: Profile | null;
@@ -494,9 +495,16 @@ export function Settings({
             </div>
 
             <div>
-              <label className="block text-xs text-slate-400 mb-1">
-                Ahorro previo inicial (€) — punto de partida del acumulado
-              </label>
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <label className="block text-xs text-slate-400">
+                  Ahorro previo inicial (€) — punto de partida del acumulado
+                </label>
+                <HelpToggle
+                  guideKeys={['planning_rules_and_initial']}
+                  buttonLabel="?"
+                  compact
+                />
+              </div>
               <input
                 type="text"
                 inputMode="decimal"
@@ -666,7 +674,24 @@ export function Settings({
         </section>
       </div>
 
-      {/* 3. COPIA DE SEGURIDAD */}
+      {/* 3. GUÍA COMPLETA Y COPIA DE SEGURIDAD */}
+      <section className="bg-slate-900 border border-sky-500/30 rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <h3 className="text-sm font-bold text-white">
+            Manual rápido de funciones avanzadas
+          </h3>
+          <p className="text-xs text-slate-400 mt-0.5">
+            Consulta cuándo usar cada opción con ejemplos prácticos: sincronización de grupos, fecha de corte, botón Saldar, subida de CSV encima vs. revertir, Reajustes y saldo inicial.
+          </p>
+        </div>
+
+        <HelpToggle
+          showAllGuides
+          buttonLabel="Abrir guía completa"
+          modalTitle="Manual rápido de funciones"
+        />
+      </section>
+
       <section className="bg-slate-900 border border-slate-800 rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h3 className="text-sm font-bold text-white">

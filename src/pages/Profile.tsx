@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import type { Profile as ProfileType } from '../lib/types';
+import { HelpToggle } from '../components/HelpToggle';
 
 interface ProfileProps {
   profile: ProfileType | null;
@@ -127,22 +128,30 @@ export function Profile({ profile, onUpdated }: ProfileProps) {
   return (
     <div className="max-w-2xl mx-auto space-y-5">
       {/* Cabecera perfil */}
-      <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 flex items-center gap-4">
-        <div
-          className="w-16 h-16 rounded-full flex items-center justify-center text-2xl font-extrabold text-white shrink-0 shadow-lg"
-          style={{ backgroundColor: avatarColor }}
-        >
-          {initial}
+      <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 flex flex-wrap items-center justify-between gap-4">
+        <div className="flex items-center gap-4 min-w-0">
+          <div
+            className="w-16 h-16 rounded-full flex items-center justify-center text-2xl font-extrabold text-white shrink-0 shadow-lg"
+            style={{ backgroundColor: avatarColor }}
+          >
+            {initial}
+          </div>
+          <div className="min-w-0">
+            <h2 className="text-lg font-bold text-white truncate">
+              {profile?.full_name || 'Mi Perfil'}
+            </h2>
+            <p className="text-xs text-slate-400 flex items-center gap-1.5 mt-0.5 truncate">
+              <Mail className="w-3.5 h-3.5 shrink-0" />
+              {profile?.email}
+            </p>
+          </div>
         </div>
-        <div className="min-w-0">
-          <h2 className="text-lg font-bold text-white truncate">
-            {profile?.full_name || 'Mi Perfil'}
-          </h2>
-          <p className="text-xs text-slate-400 flex items-center gap-1.5 mt-0.5 truncate">
-            <Mail className="w-3.5 h-3.5 shrink-0" />
-            {profile?.email}
-          </p>
-        </div>
+        <HelpToggle
+          showAllGuides
+          buttonLabel="Guía de funciones"
+          modalTitle="Manual rápido de funciones"
+          compact
+        />
       </div>
 
       {/* Editar nombre y color */}

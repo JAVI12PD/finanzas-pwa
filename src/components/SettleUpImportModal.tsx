@@ -22,6 +22,7 @@ import {
   type ParsedSettleUpRow,
 } from '../lib/splitUtils';
 import { formatEUR } from '../lib/format';
+import { HelpToggle } from './HelpToggle';
 
 interface EditableImportRow extends ParsedSettleUpRow {
   rowKey: number;
@@ -853,9 +854,17 @@ export function SettleUpImportModal({
 
                     {mySyncEnabled && syncToFinances && (
                       <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/80 text-[11px]">
-                        <span className="text-slate-400">
-                          Solo sincronizar desde fecha (vacío = todos):
-                        </span>
+                        <div className="flex items-center gap-2">
+                          <span className="text-slate-400">
+                            Solo sincronizar desde fecha (vacío = todos):
+                          </span>
+                          <HelpToggle
+                            guideKeys={['settleup_sync_and_bank_match', 'csv_settleup_reupload']}
+                            buttonLabel="Guía"
+                            modalTitle="Importar CSV de Settle Up"
+                            compact
+                          />
+                        </div>
                         <div className="flex items-center gap-2">
                           <input
                             type="date"

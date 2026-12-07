@@ -30,6 +30,7 @@ import {
   evaluateCalcExpression,
   formatCalcDisplay,
 } from './CalculatorPad';
+import { HelpToggle } from './HelpToggle';
 
 type SplitMode = 'equal' | 'single' | 'exact';
 
@@ -473,13 +474,21 @@ export function SplitExpenseModal({
             </select>
           </div>
 
-          <button
-            type="button"
-            onClick={onClose}
-            className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
-          >
-            <X className="w-5 h-5" />
-          </button>
+          <div className="flex items-center gap-1.5">
+            <HelpToggle
+              guideKeys={['split_expense_mode', 'settle_debts']}
+              buttonLabel="Ayuda"
+              modalTitle="Nuevo gasto vs. Pago de deudas"
+              compact
+            />
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
         </div>
 
         {/* PASO 1: ESTILO SETTLE UP + CALCULADORA */}
