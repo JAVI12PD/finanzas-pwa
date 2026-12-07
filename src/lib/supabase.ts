@@ -53,6 +53,7 @@ export async function fetchUserSplitContext(
     myMemberIds: new Set(),
     groupNameById: new Map(),
     syncedGroupIds: new Set(),
+    syncStartDateByGroup: new Map(),
     expenses: [],
   };
 
@@ -76,7 +77,7 @@ export async function fetchUserSplitContext(
       supabase.from('split_groups').select('id, name').in('id', groupIds),
       supabase
         .from('split_member_sync_settings')
-        .select('member_id, workspace_id, sync_enabled')
+        .select('member_id, workspace_id, sync_enabled, sync_start_date')
         .eq('user_id', userId),
       fetchAllPaginated<SplitExpense>((from, to) =>
         supabase
@@ -97,13 +98,19 @@ export async function fetchUserSplitContext(
   );
 
   const syncedGroupIds = new Set<string>();
+  const syncStartDateByGroup = new Map<string, string>();
   for (const s of (syncData as Pick<
     SplitSyncSetting,
-    'member_id' | 'workspace_id' | 'sync_enabled'
+    'member_id' | 'workspace_id' | 'sync_enabled' | 'sync_start_date'
   >[]) ?? []) {
     if (s.sync_enabled && s.workspace_id === workspaceId) {
       const gid = memberIdToGroupId.get(s.member_id);
-      if (gid) syncedGroupIds.add(gid);
+      if (gid) {
+        syncedGroupIds.add(gid);
+        if (s.sync_start_date) {
+          syncStartDateByGroup.set(gid, s.sync_start_date);
+        }
+      }
     }
   }
 
@@ -111,6 +118,7 @@ export async function fetchUserSplitContext(
     myMemberIds,
     groupNameById,
     syncedGroupIds,
+    syncStartDateByGroup,
     expenses: (expensesData as unknown as SplitExpense[]) ?? [],
   };
 }

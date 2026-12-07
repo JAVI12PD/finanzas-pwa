@@ -133,6 +133,7 @@ export function Groups({
   // Sincronización privada y reversión CSV
   const [syncWorkspaceId, setSyncWorkspaceId] = useState('');
   const [syncEnabled, setSyncEnabled] = useState(false);
+  const [syncStartDate, setSyncStartDate] = useState('');
   const [savingSync, setSavingSync] = useState(false);
   const [syncMsg, setSyncMsg] = useState<string | null>(null);
   const [revertingBatchId, setRevertingBatchId] = useState<string | null>(null);
@@ -228,9 +229,11 @@ export function Groups({
         setMySync(typedCfg);
         setSyncEnabled(typedCfg?.sync_enabled ?? false);
         setSyncWorkspaceId(typedCfg?.workspace_id ?? workspaces[0]?.id ?? '');
+        setSyncStartDate(typedCfg?.sync_start_date ?? '');
       } else {
         setMySync(null);
         setSyncEnabled(false);
+        setSyncStartDate('');
       }
     },
     [userId, workspaces]
@@ -532,6 +535,7 @@ export function Groups({
           p_workspace_id: targetWs,
           p_sync_enabled: true,
           p_backfill: false,
+          p_sync_start_date: null,
         });
       }
       setNewGroupName('');
@@ -682,6 +686,7 @@ export function Groups({
       p_workspace_id: syncWorkspaceId || null,
       p_sync_enabled: syncEnabled,
       p_backfill: backfill,
+      p_sync_start_date: syncStartDate || null,
     });
 
     setSavingSync(false);
@@ -1094,6 +1099,26 @@ export function Groups({
                     </button>
                   )}
                 </div>
+                {syncEnabled && (
+                  <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px] text-slate-400">
+                    <span>Ignorar en Efectivo de bancos deudas anteriores a:</span>
+                    <input
+                      type="date"
+                      value={syncStartDate}
+                      onChange={(e) => setSyncStartDate(e.target.value)}
+                      className="bg-slate-900 border border-slate-800 rounded-lg px-2 py-1 text-xs text-white focus:outline-none focus:border-emerald-500"
+                    />
+                    {syncStartDate && (
+                      <button
+                        type="button"
+                        onClick={() => setSyncStartDate('')}
+                        className="text-slate-400 hover:text-white underline cursor-pointer"
+                      >
+                        Quitar fecha
+                      </button>
+                    )}
+                  </div>
+                )}
                 {syncMsg && <p className="text-xs text-emerald-300">{syncMsg}</p>}
               </div>
 

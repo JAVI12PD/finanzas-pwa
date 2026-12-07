@@ -59,6 +59,9 @@ export interface ParsedBankRow {
     isInternalDirection?: 'inbound' | 'outbound';
     isOwnCounterparty?: boolean;
     pairedInCurrentBatch?: boolean;
+    matchedSplitExpenseId?: string;
+    matchedSplitDetail?: string;
+    isApproximateSplitMatch?: boolean;
     appliedRuleId?: string;
   };
 }
@@ -1711,8 +1714,40 @@ export function applyDatabaseDeduplication(
     return myShare <= 0.005;
   };
 
-  const usedSplitExpenseIds = new Set<string>();
+  const usedSplitExpenseIds = new Set<string>(
+    existingTransactions
+      .map((t) => t.matched_split_expense_id)
+      .filter((v): v is string => Boolean(v))
+  );
   const usedExistingTxIds = new Set<string>();
+
+  const isSplitWithinSyncStart = (exp: SplitExpense): boolean => {
+    const start = splitContext?.syncStartDateByGroup?.get(exp.group_id);
+    return !start || exp.expense_date >= start;
+  };
+
+  const scoreSplitCandidate = (row: ParsedBankRow, exp: SplitExpense): number => {
+    const diffDays = Math.abs(daysBetweenISO(row.dateISO, exp.expense_date));
+    let score = 100 - diffDays * 3;
+    if (exp.type === 'settlement') {
+      if (row.paymentMethod === 'Bizum' || row.paymentMethod === 'Transferencia') {
+        score += 30;
+      }
+    } else if (row.paymentMethod === exp.payment_method) {
+      score += 15;
+    }
+    const conceptNorm = normalizeText(`${row.description} ${row.rawConcept}`);
+    const expTokens = normalizeText(exp.description || exp.category_name)
+      .split(' ')
+      .filter((t) => t.length >= 3);
+    if (expTokens.some((tok) => conceptNorm.includes(tok))) {
+      score += 25;
+    }
+    return score;
+  };
+
+  const formatShortSplitDate = (iso: string) =>
+    `${iso.slice(8, 10)}/${iso.slice(5, 7)}`;
 
   const activeRules = recurringRules.filter((r) => r.is_active);
 
@@ -1784,71 +1819,101 @@ export function applyDatabaseDeduplication(
       return updated;
     }
 
-    // 2. Cruce con gastos compartidos realmente sincronizados en Finanzas (±3 días)
+    // 2. Cruce inteligente con gastos compartidos y liquidaciones sincronizadas
     if (splitContext && splitContext.expenses.length > 0) {
       if (updated.type === 'expense') {
-        // 2a. Gasto pagado por mí en grupo compartido dentro del periodo sincronizado
+        // 2a. Gasto pagado por mí en grupo compartido dentro del periodo sincronizado (±7 días)
         const splitExpMatch = splitContext.expenses
           .filter((e) => !usedSplitExpenseIds.has(e.id))
           .filter(
             (e) =>
               e.type === 'expense' &&
               splitContext.myMemberIds.has(e.paid_by_member_id) &&
+              isSplitWithinSyncStart(e) &&
               isSplitTrackedInFinances(e) &&
+              (updated.paymentMethod !== 'Efectivo' || e.payment_method === 'Efectivo') &&
               Math.abs(Number(e.total_amount) - updated.amount) <= 0.01 &&
-              Math.abs(daysBetweenISO(updated.dateISO, e.expense_date)) <= 3
+              Math.abs(daysBetweenISO(updated.dateISO, e.expense_date)) <= 7
           )
           .sort(
-            (a, b) =>
-              Math.abs(daysBetweenISO(updated.dateISO, a.expense_date)) -
-              Math.abs(daysBetweenISO(updated.dateISO, b.expense_date))
+            (a, b) => scoreSplitCandidate(updated, b) - scoreSplitCandidate(updated, a)
           )[0];
 
         if (splitExpMatch) {
           usedSplitExpenseIds.add(splitExpMatch.id);
           const groupName =
             splitContext.groupNameById.get(splitExpMatch.group_id) ?? 'Grupo';
+          const diffDays = Math.abs(
+            daysBetweenISO(updated.dateISO, splitExpMatch.expense_date)
+          );
           updated.skipReason = 'split_expense';
-          updated.skipLabel = `Ya en grupo (${groupName})`;
+          updated.skipLabel =
+            diffDays > 3
+              ? `Ya en grupo (${groupName} · ±${diffDays}d)`
+              : `Ya en grupo (${groupName})`;
           updated.selected = false;
-          updated.needsReview = false;
+          updated.needsReview = diffDays > 3;
+          updated.meta = {
+            ...updated.meta,
+            matchedSplitExpenseId: splitExpMatch.id,
+            matchedSplitDetail: `${groupName} · ${splitExpMatch.description || splitExpMatch.category_name} (${formatShortSplitDate(splitExpMatch.expense_date)})`,
+            isApproximateSplitMatch: diffDays > 3,
+          };
           return updated;
         }
 
-        // 2b. Pago saldando una deuda mía en periodo sincronizado
+        // 2b. Pago saldando una deuda mía (Bizum / Transferencia ±14 días)
         const settleOutMatch = splitContext.expenses
           .filter((e) => !usedSplitExpenseIds.has(e.id))
           .filter(
             (e) =>
               e.type === 'settlement' &&
               splitContext.myMemberIds.has(e.paid_by_member_id) &&
+              isSplitWithinSyncStart(e) &&
               isSplitTrackedInFinances(e) &&
+              updated.paymentMethod !== 'Efectivo' &&
               Math.abs(Number(e.total_amount) - updated.amount) <= 0.01 &&
-              Math.abs(daysBetweenISO(updated.dateISO, e.expense_date)) <= 3
+              Math.abs(daysBetweenISO(updated.dateISO, e.expense_date)) <= 14
           )
           .sort(
-            (a, b) =>
-              Math.abs(daysBetweenISO(updated.dateISO, a.expense_date)) -
-              Math.abs(daysBetweenISO(updated.dateISO, b.expense_date))
+            (a, b) => scoreSplitCandidate(updated, b) - scoreSplitCandidate(updated, a)
           )[0];
 
         if (settleOutMatch) {
           usedSplitExpenseIds.add(settleOutMatch.id);
           const groupName =
             splitContext.groupNameById.get(settleOutMatch.group_id) ?? 'Grupo';
+          const diffDays = Math.abs(
+            daysBetweenISO(updated.dateISO, settleOutMatch.expense_date)
+          );
           updated.skipReason = 'split_settlement';
-          updated.skipLabel = `Salda deuda en grupo (${groupName})`;
+          updated.skipLabel =
+            diffDays > 3
+              ? `Salda deuda en grupo (${groupName} · ±${diffDays}d)`
+              : `Salda deuda en grupo (${groupName})`;
           updated.selected = false;
-          updated.needsReview = false;
+          updated.needsReview = diffDays > 5;
+          updated.meta = {
+            ...updated.meta,
+            matchedSplitExpenseId: settleOutMatch.id,
+            matchedSplitDetail: `${groupName} · Saldado (${formatShortSplitDate(settleOutMatch.expense_date)})`,
+            isApproximateSplitMatch: diffDays > 3,
+          };
           return updated;
         }
-      } else if (updated.type === 'refund') {
-        // 2c. Bizum recibido que salda una deuda a mi favor en periodo sincronizado
+      } else if (
+        updated.type === 'refund' ||
+        (updated.type === 'income' &&
+          (updated.paymentMethod === 'Transferencia' ||
+            updated.paymentMethod === 'Bizum'))
+      ) {
+        // 2c. Bizum o transferencia recibida que salda una deuda a mi favor (±14 días)
         const settleInMatch = splitContext.expenses
           .filter((e) => !usedSplitExpenseIds.has(e.id))
           .filter(
             (e) =>
               e.type === 'settlement' &&
+              isSplitWithinSyncStart(e) &&
               isSplitTrackedInFinances(e) &&
               (e.split_expense_shares ?? []).some(
                 (s) =>
@@ -1856,22 +1921,32 @@ export function applyDatabaseDeduplication(
                   Number(s.share_amount) > 0
               ) &&
               Math.abs(Number(e.total_amount) - updated.amount) <= 0.01 &&
-              Math.abs(daysBetweenISO(updated.dateISO, e.expense_date)) <= 3
+              Math.abs(daysBetweenISO(updated.dateISO, e.expense_date)) <= 14
           )
           .sort(
-            (a, b) =>
-              Math.abs(daysBetweenISO(updated.dateISO, a.expense_date)) -
-              Math.abs(daysBetweenISO(updated.dateISO, b.expense_date))
+            (a, b) => scoreSplitCandidate(updated, b) - scoreSplitCandidate(updated, a)
           )[0];
 
         if (settleInMatch) {
           usedSplitExpenseIds.add(settleInMatch.id);
           const groupName =
             splitContext.groupNameById.get(settleInMatch.group_id) ?? 'Grupo';
+          const diffDays = Math.abs(
+            daysBetweenISO(updated.dateISO, settleInMatch.expense_date)
+          );
           updated.skipReason = 'split_settlement';
-          updated.skipLabel = `Salda deuda en grupo (${groupName})`;
+          updated.skipLabel =
+            diffDays > 3
+              ? `Salda deuda en grupo (${groupName} · ±${diffDays}d)`
+              : `Salda deuda en grupo (${groupName})`;
           updated.selected = false;
-          updated.needsReview = false;
+          updated.needsReview = diffDays > 5;
+          updated.meta = {
+            ...updated.meta,
+            matchedSplitExpenseId: settleInMatch.id,
+            matchedSplitDetail: `${groupName} · Saldado (${formatShortSplitDate(settleInMatch.expense_date)})`,
+            isApproximateSplitMatch: diffDays > 3,
+          };
           return updated;
         }
       }
@@ -1984,7 +2059,7 @@ export function applyDatabaseDeduplication(
           r.skipReason === null &&
           r.type === 'expense' &&
           r.amount < targetAmount &&
-          Math.abs(daysBetweenISO(r.dateISO, exp.expense_date)) <= 3
+          Math.abs(daysBetweenISO(r.dateISO, exp.expense_date)) <= 7
       );
 
       let matchedPair: [ParsedBankRow, ParsedBankRow] | null = null;
@@ -2015,6 +2090,11 @@ export function applyDatabaseDeduplication(
           r.skipLabel = `Ya en grupo (${groupName} · fraccionado)`;
           r.selected = false;
           r.needsReview = false;
+          r.meta = {
+            ...r.meta,
+            matchedSplitExpenseId: exp.id,
+            matchedSplitDetail: `${groupName} · ${exp.description || exp.category_name} (fraccionado)`,
+          };
         }
       }
     }

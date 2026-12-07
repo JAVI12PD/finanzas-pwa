@@ -43,6 +43,7 @@ export interface Transaction {
   recurring_month: string | null;
   split_expense_id?: string | null;
   split_member_id?: string | null;
+  matched_split_expense_id?: string | null;
   external_ref?: string | null;
   import_batch_id?: string | null;
   import_filename?: string | null;
@@ -99,6 +100,7 @@ export interface SplitSyncSetting {
   user_id: string;
   workspace_id: string | null;
   sync_enabled: boolean;
+  sync_start_date?: string | null;
 }
 
 export interface SplitExpenseShare {
@@ -130,6 +132,7 @@ export interface SplitMatchContext {
   myMemberIds: Set<string>;
   groupNameById: Map<string, string>;
   syncedGroupIds?: Set<string>;
+  syncStartDateByGroup?: Map<string, string>;
   expenses: SplitExpense[];
 }
 

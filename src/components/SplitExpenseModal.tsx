@@ -19,9 +19,11 @@ import {
   type SplitExpense,
   type SplitGroupMember,
   type SplitSyncSetting,
+  type Transaction,
   type Workspace,
 } from '../lib/types';
-import { formatEUR, todayISO } from '../lib/format';
+import { findBankCandidatesForSplit } from '../lib/splitUtils';
+import { formatDateES, formatEUR, todayISO } from '../lib/format';
 import { DateInputES } from './DateInputES';
 import {
   CalculatorPad,
@@ -93,6 +95,9 @@ export function SplitExpenseModal({
 
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [recentWsTxs, setRecentWsTxs] = useState<Transaction[]>([]);
+  const [selectedReconcileId, setSelectedReconcileId] = useState<string | null>(null);
+  const [reconcileBankTx, setReconcileBankTx] = useState(true);
 
   const mergedCategories = useMemo(() => {
     const set = new Set<string>([
@@ -178,6 +183,35 @@ export function SplitExpenseModal({
     setPaymentMethod('Tarjeta');
   }, [open, editingExpense, prefillSettlement, members, myMemberId, mergedCategories]);
 
+  useEffect(() => {
+    if (!open || editingExpense || !targetWorkspace || !myMemberId) {
+      setRecentWsTxs([]);
+      return;
+    }
+    let active = true;
+    const d = new Date();
+    d.setDate(d.getDate() - 35);
+    const cutoffISO = d.toISOString().slice(0, 10);
+
+    supabase
+      .from('transactions')
+      .select('*')
+      .eq('workspace_id', targetWorkspace.id)
+      .is('split_expense_id', null)
+      .gte('transaction_date', cutoffISO)
+      .order('transaction_date', { ascending: false })
+      .limit(120)
+      .then(({ data }) => {
+        if (active && Array.isArray(data)) {
+          setRecentWsTxs(data as Transaction[]);
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [open, editingExpense, targetWorkspace, myMemberId]);
+
   const evaluated = evaluateCalcExpression(expression);
   const numericTotal = evaluated !== null && evaluated > 0 ? evaluated : 0;
   const hasOperator = /[+\-*/]/.test(expression);
@@ -242,6 +276,72 @@ export function SplitExpenseModal({
     );
   }, [computedShares, myMemberId, modeType]);
 
+  const bankCandidates = useMemo(() => {
+    if (editingExpense || !targetWorkspace || !myMemberId || numericTotal <= 0) {
+      return [];
+    }
+    if (modeType === 'settlement') {
+      const direction =
+        paidById === myMemberId
+          ? 'outbound'
+          : settlementToId === myMemberId
+          ? 'inbound'
+          : null;
+      if (!direction) return [];
+      const counterId = direction === 'outbound' ? settlementToId : paidById;
+      const counterName =
+        members.find((m) => m.id === counterId)?.display_name ?? '';
+      return findBankCandidatesForSplit({
+        modeType: 'settlement',
+        amount: numericTotal,
+        referenceDateISO: date,
+        direction,
+        counterpartyName: counterName,
+        transactions: recentWsTxs,
+      });
+    }
+    if (!mySyncSetting?.sync_enabled || paidById !== myMemberId) return [];
+    return findBankCandidatesForSplit({
+      modeType: 'expense',
+      amount: numericTotal,
+      referenceDateISO: date,
+      direction: 'outbound',
+      conceptHint: description || categoryName,
+      transactions: recentWsTxs,
+    });
+  }, [
+    editingExpense,
+    targetWorkspace,
+    myMemberId,
+    numericTotal,
+    modeType,
+    paidById,
+    settlementToId,
+    members,
+    date,
+    recentWsTxs,
+    mySyncSetting?.sync_enabled,
+    description,
+    categoryName,
+  ]);
+
+  useEffect(() => {
+    const best = bankCandidates[0];
+    if (best && best.isExactAmount && best.daysDiff <= 14) {
+      setSelectedReconcileId(best.tx.id);
+      setReconcileBankTx(true);
+    } else if (best) {
+      setSelectedReconcileId(best.tx.id);
+      setReconcileBankTx(false);
+    } else {
+      setSelectedReconcileId(null);
+      setReconcileBankTx(false);
+    }
+  }, [bankCandidates]);
+
+  const selectedCandidate =
+    bankCandidates.find((c) => c.tx.id === selectedReconcileId) ?? null;
+
   if (!open) return null;
 
   function toggleIncluded(id: string) {
@@ -292,12 +392,17 @@ export function SplitExpenseModal({
     }
 
     setSaving(true);
+    const effectiveDate =
+      modeType === 'settlement' && reconcileBankTx && selectedCandidate
+        ? selectedCandidate.tx.transaction_date
+        : date;
+
     const { error: err } = await supabase.rpc('save_split_expense', {
       p_group_id: groupId,
       p_paid_by_member_id: paidById,
       p_type: modeType,
       p_total_amount: Number(numericTotal.toFixed(2)),
-      p_expense_date: date,
+      p_expense_date: effectiveDate,
       p_description:
         description.trim() ||
         (modeType === 'settlement' ? 'Pago de deudas' : categoryName),
@@ -307,12 +412,20 @@ export function SplitExpenseModal({
       p_expense_id: editingExpense?.id ?? null,
     });
 
-    setSaving(false);
     if (err) {
+      setSaving(false);
       setError('Error al guardar: ' + err.message);
       return;
     }
 
+    if (reconcileBankTx && selectedCandidate) {
+      await supabase
+        .from('transactions')
+        .delete()
+        .eq('id', selectedCandidate.tx.id);
+    }
+
+    setSaving(false);
     onSaved();
     onClose();
   }
@@ -745,6 +858,45 @@ export function SplitExpenseModal({
               <p className="text-xs text-rose-400 bg-rose-500/10 border border-rose-500/20 rounded-xl p-3">
                 {error}
               </p>
+            )}
+
+            {bankCandidates.length > 0 && targetWorkspace && !editingExpense && (
+              <div className="p-3 rounded-xl bg-sky-500/10 border border-sky-500/30 space-y-2 text-xs">
+                <p className="text-sky-300 font-semibold">
+                  Detectado movimiento similar en {targetWorkspace.name}
+                </p>
+                {bankCandidates.length > 1 && (
+                  <select
+                    value={selectedReconcileId ?? ''}
+                    onChange={(e) => setSelectedReconcileId(e.target.value || null)}
+                    className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white"
+                  >
+                    {bankCandidates.map((c) => (
+                      <option key={c.tx.id} value={c.tx.id}>
+                        {formatDateES(c.tx.transaction_date)} · {c.tx.description} ({formatEUR(Number(c.tx.amount))})
+                      </option>
+                    ))}
+                  </select>
+                )}
+                {selectedCandidate && (
+                  <label className="flex items-start gap-2 text-slate-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={reconcileBankTx}
+                      onChange={(e) => setReconcileBankTx(e.target.checked)}
+                      className="w-4 h-4 mt-0.5 accent-sky-500 cursor-pointer shrink-0"
+                    />
+                    <span>
+                      <strong>{selectedCandidate.tx.description}</strong> (
+                      {formatEUR(Number(selectedCandidate.tx.amount))} ·{' '}
+                      {formatDateES(selectedCandidate.tx.transaction_date)}).{' '}
+                      {modeType === 'settlement'
+                        ? 'Usar su fecha y limpiar este duplicado de Movimientos al saldar.'
+                        : `Sustituir el cargo completo del banco por tu parte (${formatEUR(mySharePreview)}).`}
+                    </span>
+                  </label>
+                )}
+              </div>
             )}
 
             <button

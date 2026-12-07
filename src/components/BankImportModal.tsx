@@ -676,7 +676,15 @@ export function BankImportModal({
     patch: Partial<
       Pick<
         ParsedBankRow,
-        'selected' | 'description' | 'type' | 'categoryId' | 'isFixed' | 'needsReview'
+        | 'selected'
+        | 'description'
+        | 'type'
+        | 'categoryId'
+        | 'isFixed'
+        | 'needsReview'
+        | 'skipReason'
+        | 'skipLabel'
+        | 'meta'
       >
     >
   ) {
@@ -1421,9 +1429,117 @@ export function BankImportModal({
                                 </button>
                               )}
 
+                              {(r.skipReason === 'split_expense' ||
+                                r.skipReason === 'split_settlement') && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    updateRow(r.id, {
+                                      selected: true,
+                                      skipReason: null,
+                                      skipLabel: null,
+                                      needsReview: true,
+                                      meta: {
+                                        ...r.meta,
+                                        matchedSplitExpenseId: undefined,
+                                        matchedSplitDetail: undefined,
+                                        isApproximateSplitMatch: undefined,
+                                      },
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border bg-amber-500/10 border-amber-500/30 text-amber-300 hover:bg-amber-500/20 cursor-pointer"
+                                  title="Si este movimiento bancario NO corresponde a ese gasto de grupo, pulsa para incluirlo como movimiento normal"
+                                >
+                                  No es del grupo
+                                </button>
+                              )}
+
+                              {!lockedByDb &&
+                                !r.skipReason &&
+                                splitContext &&
+                                splitContext.expenses.length > 0 &&
+                                (r.paymentMethod === 'Bizum' ||
+                                  r.paymentMethod === 'Transferencia' ||
+                                  r.needsReview) && (() => {
+                                  const usedIds = new Set(
+                                    rows
+                                      .map((x) => x.meta.matchedSplitExpenseId)
+                                      .filter((v): v is string => Boolean(v))
+                                  );
+                                  const candidates = splitContext.expenses
+                                    .filter((e) => !usedIds.has(e.id))
+                                    .filter((e) => {
+                                      const diffMs = Math.abs(
+                                        new Date(r.dateISO).getTime() -
+                                          new Date(e.expense_date).getTime()
+                                      );
+                                      if (diffMs > 30 * 86400000) return false;
+                                      if (e.type === 'settlement') {
+                                        return (
+                                          r.paymentMethod === 'Bizum' ||
+                                          r.paymentMethod === 'Transferencia'
+                                        );
+                                      }
+                                      return (
+                                        r.type === 'expense' &&
+                                        splitContext.myMemberIds.has(e.paid_by_member_id)
+                                      );
+                                    })
+                                    .slice(0, 12);
+                                  if (candidates.length === 0) return null;
+                                  return (
+                                    <select
+                                      value=""
+                                      onChange={(e) => {
+                                        const exp = candidates.find(
+                                          (c) => c.id === e.target.value
+                                        );
+                                        if (!exp) return;
+                                        const gName =
+                                          splitContext.groupNameById.get(exp.group_id) ??
+                                          'Grupo';
+                                        const dShort = `${exp.expense_date.slice(8, 10)}/${exp.expense_date.slice(5, 7)}`;
+                                        updateRow(r.id, {
+                                          selected: false,
+                                          needsReview: false,
+                                          skipReason:
+                                            exp.type === 'settlement'
+                                              ? 'split_settlement'
+                                              : 'split_expense',
+                                          skipLabel:
+                                            exp.type === 'settlement'
+                                              ? `Salda deuda en grupo (${gName})`
+                                              : `Ya en grupo (${gName})`,
+                                          meta: {
+                                            ...r.meta,
+                                            matchedSplitExpenseId: exp.id,
+                                            matchedSplitDetail: `${gName} · ${exp.description || exp.category_name} (${dShort})`,
+                                          },
+                                        });
+                                      }}
+                                      className="bg-slate-900 border border-slate-800 rounded-lg px-2 py-1 text-slate-300 focus:outline-none focus:border-emerald-500 max-w-[170px] cursor-pointer"
+                                    >
+                                      <option value="">¿Vincular a grupo?</option>
+                                      {candidates.map((exp) => {
+                                        const gName =
+                                          splitContext.groupNameById.get(exp.group_id) ??
+                                          'Grupo';
+                                        return (
+                                          <option key={exp.id} value={exp.id}>
+                                            [{gName}] {exp.description || exp.category_name} ({formatEUR(Number(exp.total_amount))})
+                                          </option>
+                                        );
+                                      })}
+                                    </select>
+                                  );
+                                })()}
+
                               <span className="text-slate-500 truncate">
-                                {r.paymentMethod}
-                                {r.rawConcept !== r.description
+                                {r.meta.matchedSplitDetail
+                                  ? `Vinculado: ${r.meta.matchedSplitDetail}`
+                                  : r.paymentMethod}
+                                {!r.meta.matchedSplitDetail &&
+                                r.rawConcept !== r.description
                                   ? ` · Original: ${r.rawConcept}`
                                   : ''}
                               </span>

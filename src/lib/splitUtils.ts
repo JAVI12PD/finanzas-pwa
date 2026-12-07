@@ -1,4 +1,9 @@
-import type { SplitExpense, SplitGroupMember, SplitMatchContext } from './types';
+import type {
+  SplitExpense,
+  SplitGroupMember,
+  SplitMatchContext,
+  Transaction,
+} from './types';
 import {
   classifyMerchantCategory,
   mapExternalCategoryName,
@@ -142,6 +147,8 @@ export function calculateSyncedGroupsBalance(
   let net = 0;
   for (const exp of splitContext.expenses) {
     if (!splitContext.syncedGroupIds.has(exp.group_id)) continue;
+    const minStartDate = splitContext.syncStartDateByGroup?.get(exp.group_id);
+    if (minStartDate && exp.expense_date < minStartDate) continue;
     if (cutoffDateISO && exp.expense_date > cutoffDateISO) continue;
     if (splitContext.myMemberIds.has(exp.paid_by_member_id)) {
       net += Number(exp.total_amount);
@@ -157,6 +164,112 @@ export function calculateSyncedGroupsBalance(
     netBalance: Number(net.toFixed(2)),
     groupNames,
   };
+}
+
+export interface BankSplitCandidate {
+  tx: Transaction;
+  daysDiff: number;
+  amountDiff: number;
+  score: number;
+  isExactAmount: boolean;
+}
+
+function normalizeSplitMatchText(s: string): string {
+  return s
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function diffDaysISO(aISO: string, bISO: string): number {
+  const pa = aISO.split('-').map(Number);
+  const pb = bISO.split('-').map(Number);
+  if (pa.length !== 3 || pb.length !== 3) return 9999;
+  return Math.round(
+    (Date.UTC(pa[0], pa[1] - 1, pa[2]) - Date.UTC(pb[0], pb[1] - 1, pb[2])) /
+      86400000
+  );
+}
+
+/**
+ * Busca movimientos bancarios ya importados en Movimientos que correspondan
+ * con un saldado ('settlement') o gasto compartido ('expense') para conciliarlos sin duplicar.
+ */
+export function findBankCandidatesForSplit(params: {
+  modeType: 'expense' | 'settlement';
+  amount: number;
+  referenceDateISO: string;
+  direction: 'inbound' | 'outbound';
+  counterpartyName?: string;
+  conceptHint?: string;
+  transactions: Transaction[];
+}): BankSplitCandidate[] {
+  const {
+    modeType,
+    amount,
+    referenceDateISO,
+    direction,
+    counterpartyName = '',
+    conceptHint = '',
+    transactions,
+  } = params;
+
+  if (!Number.isFinite(amount) || amount <= 0) return [];
+
+  const maxDays = modeType === 'settlement' ? 21 : 14;
+  const maxAmtDiff = modeType === 'settlement' ? 0.5 : 0.05;
+  const nameTokens = normalizeSplitMatchText(counterpartyName)
+    .split(/[\s.,]+/)
+    .filter((t) => t.length >= 3);
+  const hintTokens = normalizeSplitMatchText(conceptHint)
+    .split(/[\s.,]+/)
+    .filter((t) => t.length >= 3);
+
+  const candidates: BankSplitCandidate[] = [];
+
+  for (const tx of transactions) {
+    if (tx.split_expense_id || tx.matched_split_expense_id) continue;
+
+    if (direction === 'inbound') {
+      if (tx.type !== 'refund' && tx.type !== 'income') continue;
+    } else {
+      if (tx.type !== 'expense') continue;
+    }
+
+    const txAmt = Number(tx.amount);
+    const amountDiff = Number(Math.abs(txAmt - amount).toFixed(2));
+    if (amountDiff > maxAmtDiff) continue;
+
+    const daysDiff = Math.abs(diffDaysISO(tx.transaction_date, referenceDateISO));
+    if (daysDiff > maxDays) continue;
+
+    if (modeType === 'settlement' && tx.payment_method === 'Efectivo') continue;
+
+    const normDesc = normalizeSplitMatchText(tx.description);
+    let score = 100 - daysDiff * 2 - amountDiff * 40;
+    if (amountDiff <= 0.01) score += 40;
+    if (
+      modeType === 'settlement' &&
+      (tx.payment_method === 'Bizum' || tx.payment_method === 'Transferencia')
+    ) {
+      score += 25;
+    }
+    if (nameTokens.some((tok) => normDesc.includes(tok))) score += 30;
+    if (hintTokens.some((tok) => normDesc.includes(tok))) score += 20;
+    if (tx.import_batch_id) score += 10;
+
+    candidates.push({
+      tx,
+      daysDiff,
+      amountDiff,
+      score,
+      isExactAmount: amountDiff <= 0.01,
+    });
+  }
+
+  return candidates.sort((a, b) => b.score - a.score).slice(0, 5);
 }
 
 // ============================================================================
