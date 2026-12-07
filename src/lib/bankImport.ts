@@ -1288,9 +1288,8 @@ function parseSabadellMatrix(
         amountSigned < 0
           ? cleanedTr.replace(/^TRASPASO A\s+/i, 'Traspaso a ')
           : cleanedTr.replace(/^TRASPASO\s+/i, 'Traspaso desde ');
-      skipReason = 'internal_transfer';
-      skipLabel = 'Traspaso interno (subcuenta Sabadell)';
-      needsReview = false;
+      // No se omiten salvo que en la misma carga venga el extracto de la otra subcuenta (applyCrossCsvTransferMatches)
+      needsReview = true;
     } else if (
       normConcept.startsWith('TRANSFERENCIA') ||
       normConcept.startsWith('ABONO TRANSFERENCIA')
